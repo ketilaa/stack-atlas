@@ -7,6 +7,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"sort"
 	"strconv"
 	"time"
 
@@ -14,6 +15,18 @@ import (
 	"github.com/ketilaa/stack-atlas/internal/inventory"
 	"github.com/ketilaa/stack-atlas/internal/provider/gitlab"
 )
+
+// skippedDirectoryNames excludes well-known dependency-vendoring
+// directories from the ecosystem-detection fallback walk. Without this,
+// a vendored dependency's own manifest (e.g. a Go tool vendored under
+// vendor/ with its own go.mod) can produce a false-positive ecosystem
+// for a repository that isn't actually written in that ecosystem at
+// its own source level - worse than finding nothing, since it's
+// actively misleading evidence, not just incomplete evidence.
+var skippedDirectoryNames = map[string]bool{
+	"vendor":       true,
+	"node_modules": true,
+}
 
 // maxEcosystemSearchDirs bounds the fallback subdirectory walk (see
 // detectEcosystemsDeeper) so a pathologically wide/deep repository can't
@@ -127,19 +140,21 @@ func detectRepositoryEcosystems(
 }
 
 // detectEcosystemsDeeper performs an adaptive, breadth-first walk of p's
-// subdirectories (starting from rootEntries' directories), stopping as
-// soon as any ecosystem evidence is found or there's nothing left to
-// explore, bounded by maxEcosystemSearchDirs total directory fetches. A
-// single subdirectory's fetch failure (other than authentication) is
-// skipped rather than aborting the whole walk, since evidence elsewhere
-// is still valuable; but if evidence is never found and at least one
-// fetch failed along the way, that's reported as an error (we didn't
-// confirm there's no evidence, we failed to fully check) rather than a
-// silent, confident "none found."
+// subdirectories (starting from rootEntries' directories, visited in a
+// deterministic sorted order - see directoryPaths), stopping as soon as
+// any ecosystem evidence is found or there's nothing left to explore,
+// bounded by maxEcosystemSearchDirs total directory fetches. A single
+// subdirectory's fetch failure (other than authentication) is skipped
+// rather than aborting the whole walk, since evidence elsewhere is
+// still valuable. The walk is reported as incomplete - evidence unknown,
+// not confirmed absent - if either a fetch failed along the way, or the
+// search bound was reached while directories were still left
+// unexplored; either way, this search never finished, so "found
+// nothing" would be a false confidence it didn't earn.
 func detectEcosystemsDeeper(ctx context.Context, client *gitlab.Client, p gitlab.Project, rootEntries []inventory.Entry) ([]inventory.Ecosystem, error) {
 	queue := directoryPaths(rootEntries)
 	visited := 0
-	hadFailure := false
+	incomplete := false
 
 	for len(queue) > 0 && visited < maxEcosystemSearchDirs {
 		dir := queue[0]
@@ -151,7 +166,7 @@ func detectEcosystemsDeeper(ctx context.Context, client *gitlab.Client, p gitlab
 			if errors.Is(err, gitlab.ErrAuthentication) {
 				return nil, err
 			}
-			hadFailure = true
+			incomplete = true
 			continue
 		}
 
@@ -162,19 +177,36 @@ func detectEcosystemsDeeper(ctx context.Context, client *gitlab.Client, p gitlab
 		queue = append(queue, directoryPaths(entries)...)
 	}
 
-	if hadFailure {
-		return nil, errors.New("gitlab: one or more subdirectories could not be checked for ecosystem evidence")
+	if len(queue) > 0 {
+		incomplete = true
+	}
+
+	if incomplete {
+		return nil, errors.New("gitlab: ecosystem evidence search could not be completed for one or more subdirectories")
 	}
 	return nil, nil
 }
 
+// directoryPaths returns the directory entries from entries, excluding
+// well-known dependency-vendoring directories (skippedDirectoryNames)
+// and sorted by path. Sorting matters beyond cosmetics: the fallback
+// walk stops at the first evidence it finds, and GitLab's tree API
+// documents no guaranteed stable order - without a deterministic visit
+// order, which of two sibling directories' evidence "wins" could vary
+// between runs of an unchanged repository, violating this schema's
+// determinism guarantee.
 func directoryPaths(entries []inventory.Entry) []string {
 	var dirs []string
 	for _, e := range entries {
-		if e.Type == "directory" {
-			dirs = append(dirs, e.Path)
+		if e.Type != "directory" {
+			continue
 		}
+		if skippedDirectoryNames[e.Name] {
+			continue
+		}
+		dirs = append(dirs, e.Path)
 	}
+	sort.Strings(dirs)
 	return dirs
 }
 

@@ -1,21 +1,15 @@
 package detect_test
 
 import (
+	"path"
 	"testing"
 
 	"github.com/ketilaa/stack-atlas/internal/detect"
 	"github.com/ketilaa/stack-atlas/internal/inventory"
 )
 
-func entry(path, typ string) inventory.Entry {
-	name := path
-	for i := len(path) - 1; i >= 0; i-- {
-		if path[i] == '/' {
-			name = path[i+1:]
-			break
-		}
-	}
-	return inventory.Entry{Name: name, Path: path, Type: typ}
+func entry(p, typ string) inventory.Entry {
+	return inventory.Entry{Name: path.Base(p), Path: p, Type: typ}
 }
 
 func file(path string) inventory.Entry { return entry(path, "file") }

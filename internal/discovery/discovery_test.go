@@ -591,6 +591,82 @@ func TestRun_EcosystemFallbackAllDirectoriesFailReportsUnknown(t *testing.T) {
 	}
 }
 
+func TestRun_EcosystemFallbackSiblingOrderIsDeterministic(t *testing.T) {
+	// Root has two sibling directories with different ecosystem evidence,
+	// deliberately returned in reverse-alphabetical order - as if that's
+	// just how the provider's API happened to order an unordered response
+	// this run. The result must not depend on that order.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.Write([]byte(`[{"id":"a","name":"frontend","type":"tree","path":"frontend"},{"id":"b","name":"backend","type":"tree","path":"backend"}]`))
+			case "backend":
+				w.Write([]byte(`[{"id":"c","name":"pom.xml","type":"blob","path":"backend/pom.xml"}]`))
+			case "frontend":
+				w.Write([]byte(`[{"id":"d","name":"package.json","type":"blob","path":"frontend/package.json"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+			return
+		}
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	eco := doc.Repositories[0].Ecosystems
+	if len(eco) != 1 || eco[0].Name != "jvm" {
+		t.Fatalf("Ecosystems = %+v, want deterministically jvm (backend sorts before frontend, regardless of API response order)", eco)
+	}
+}
+
+func TestRun_EcosystemFallbackSkipsVendorAndNodeModulesDirectories(t *testing.T) {
+	vendorRequested := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.Write([]byte(`[{"id":"a","name":"vendor","type":"tree","path":"vendor"},{"id":"b","name":"app","type":"tree","path":"app"}]`))
+			case "vendor":
+				vendorRequested = true
+				w.Write([]byte(`[{"id":"c","name":"go.mod","type":"blob","path":"vendor/go.mod"}]`))
+			case "app":
+				w.Write([]byte(`[{"id":"d","name":"main.go","type":"blob","path":"app/main.go"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+			return
+		}
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if vendorRequested {
+		t.Error("vendor/ was fetched; it should be skipped as a known dependency-vendoring directory, not treated as source evidence")
+	}
+	if len(repo.Ecosystems) != 0 {
+		t.Errorf("Ecosystems = %+v, want empty (the only evidence is inside vendor/, which doesn't count)", repo.Ecosystems)
+	}
+	if repo.EcosystemDetectionError != "" {
+		t.Errorf("EcosystemDetectionError = %q, want empty - app/ was fully explored with no evidence, confirmed empty", repo.EcosystemDetectionError)
+	}
+}
+
 type treeCallRecorder struct {
 	paths []string
 }

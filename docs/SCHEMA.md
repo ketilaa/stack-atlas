@@ -133,28 +133,42 @@ bound. It is not a generic recursive structure scan — it exists only to
 answer "is there ecosystem evidence here," and stops the moment it has
 an answer.
 
+The search visits sibling subdirectories in a deterministic (sorted by
+path) order, and skips well-known dependency-vendoring directories
+(`vendor/`, `node_modules/`) entirely. Both matter for correctness, not
+just style: without a fixed visit order, which of two sibling
+directories' evidence "wins" when the search stops early could vary
+between runs of an unchanged repository (GitLab's tree API documents no
+guaranteed stable order), breaking this schema's determinism guarantee;
+and without skipping vendored directories, a vendored dependency's own
+manifest (e.g. a Go tool vendored under `vendor/` with its own `go.mod`)
+could produce a false-positive ecosystem for a repository that isn't
+actually written in that ecosystem at its own source level.
+
 This distinguishes three outcomes per repository, the same facts/
 unknowns/failures principle used throughout this schema:
 
 - **Evidence found** (anywhere, root or nested): `ecosystems` is
   non-empty, `ecosystem_detection_error` is omitted.
-- **Confirmed no evidence**: the search completed (reached the root,
-  and every reachable subdirectory, without error) and genuinely found
-  nothing. `ecosystems: []`, `ecosystem_detection_error` omitted — this
-  is a fact, not a failure.
-- **Unknown**: the search couldn't be completed (e.g. a subdirectory
-  fetch failed, or the root structure fetch itself had already failed).
-  `ecosystems: []` with `ecosystem_detection_error` set — this is
-  explicitly *not* the same as "confirmed no evidence."
+- **Confirmed no evidence**: the search completed — reached the root
+  and *every* reachable subdirectory within the search bound, without
+  error — and genuinely found nothing. `ecosystems: []`,
+  `ecosystem_detection_error` omitted — this is a fact, not a failure.
+- **Unknown**: the search couldn't be completed, for any reason —
+  a subdirectory fetch failed, the root structure fetch itself had
+  already failed, *or* the internal search bound was reached while
+  directories were still left unexplored. `ecosystems: []` with
+  `ecosystem_detection_error` set — this is explicitly *not* the same
+  as "confirmed no evidence," since the search never actually finished.
 
 A single subdirectory's fetch failure during the fallback search is
 skipped rather than aborting the whole search, since evidence found
 elsewhere is still valid; it only becomes an "unknown" outcome if
-evidence is never found and at least one fetch failed along the way. An
-authentication failure is treated as systemic (same token, every call)
-and stops the search immediately, short-circuiting remaining
-repositories' detection too — matching `structure_error`'s existing
-authentication short-circuit.
+evidence is never found and the search didn't actually finish (a fetch
+failed, or the bound was hit first). An authentication failure is
+treated as systemic (same token, every call) and stops the search
+immediately, short-circuiting remaining repositories' detection too —
+matching `structure_error`'s existing authentication short-circuit.
 
 ### Empty repositories
 
