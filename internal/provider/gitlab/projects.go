@@ -2,8 +2,6 @@ package gitlab
 
 import (
 	"context"
-	"net/url"
-	"strconv"
 )
 
 // ListProjects returns the projects visible to the authenticated identity
@@ -19,9 +17,7 @@ func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
 }
 
 func (c *Client) listProjectsPage(ctx context.Context, page int) ([]Project, string, error) {
-	q := url.Values{}
-	q.Set("per_page", strconv.Itoa(defaultPerPage))
-	q.Set("page", strconv.Itoa(page))
+	q := paginationQuery(page)
 	if !c.allProjects {
 		q.Set("membership", "true")
 	}

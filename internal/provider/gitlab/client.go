@@ -79,6 +79,16 @@ func (c *Client) buildURL(path string, query url.Values) string {
 	return u
 }
 
+// paginationQuery returns the per_page/page query parameters shared by
+// every paginated list endpoint this client calls. Callers add any
+// endpoint-specific parameters on top.
+func paginationQuery(page int) url.Values {
+	q := url.Values{}
+	q.Set("per_page", strconv.Itoa(defaultPerPage))
+	q.Set("page", strconv.Itoa(page))
+	return q
+}
+
 // doGet issues an authenticated GET request and decodes a JSON response
 // into dst, returning the X-Next-Page header for pagination. Shared by
 // every paginated GitLab list endpoint this client calls.

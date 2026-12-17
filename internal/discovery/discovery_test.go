@@ -98,6 +98,43 @@ func TestRun_PopulatesTopLevelEntriesFromStructure(t *testing.T) {
 	}
 }
 
+func TestRun_MapsSubmoduleAndUnknownEntryTypes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			w.Write([]byte(`[
+				{"id":"a","name":"vendor-lib","type":"commit","path":"vendor-lib"},
+				{"id":"b","name":"mystery","type":"future-gitlab-type","path":"mystery"}
+			]`))
+			return
+		}
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	entries := doc.Repositories[0].TopLevelEntries
+	if len(entries) != 2 {
+		t.Fatalf("got %d entries, want 2", len(entries))
+	}
+
+	byName := map[string]string{}
+	for _, e := range entries {
+		byName[e.Name] = e.Type
+	}
+	if byName["vendor-lib"] != "submodule" {
+		t.Errorf(`type for "vendor-lib" (GitLab type "commit") = %q, want "submodule"`, byName["vendor-lib"])
+	}
+	if byName["mystery"] != "future-gitlab-type" {
+		t.Errorf(`type for "mystery" (unrecognized GitLab type) = %q, want passed through verbatim`, byName["mystery"])
+	}
+}
+
 func TestRun_EmptyRepositorySkipsStructureFetchWithoutError(t *testing.T) {
 	treeRequested := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -161,6 +198,70 @@ func TestRun_StructureFetchFailureRecordedPerRepoWithoutFailingRun(t *testing.T)
 	}
 	if len(repo.TopLevelEntries) != 0 {
 		t.Errorf("TopLevelEntries = %+v, want empty on failure", repo.TopLevelEntries)
+	}
+}
+
+func TestRun_StopsAttemptingStructureFetchAfterAuthFailure(t *testing.T) {
+	treeRequests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			treeRequests++
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			{ID: 2, Name: "beta", PathWithNamespace: "team/beta", DefaultBranch: "main"},
+			{ID: 3, Name: "gamma", PathWithNamespace: "team/gamma", DefaultBranch: "main"},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	if doc.Status != inventory.StatusSuccess {
+		t.Fatalf("Status = %q, want success - project listing itself succeeded", doc.Status)
+	}
+	if treeRequests != 1 {
+		t.Errorf("tree endpoint was called %d times, want exactly 1 - an auth failure is systemic (same token every call), so later repositories shouldn't repeat it", treeRequests)
+	}
+	if len(doc.Repositories) != 3 {
+		t.Fatalf("got %d repositories, want 3", len(doc.Repositories))
+	}
+	for _, r := range doc.Repositories {
+		if r.StructureError == "" {
+			t.Errorf("repository %q: StructureError is empty, want the auth failure recorded", r.Name)
+		}
+	}
+}
+
+func TestRun_ErrorMessagesNeverDoublePrefix(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("not valid json")) // triggers the generic decode-error branch
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	got := doc.Repositories[0].StructureError
+	if got == "" {
+		t.Fatal("StructureError is empty, want a recorded failure")
+	}
+	if strings.Contains(got, "gitlab: gitlab:") {
+		t.Errorf("StructureError = %q, has a doubled gitlab: prefix", got)
 	}
 }
 

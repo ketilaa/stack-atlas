@@ -106,6 +106,39 @@ func TestRun_SummaryMentionsStructureErrorCount(t *testing.T) {
 	}
 }
 
+func TestRun_FailedRunSummaryAlsoMentionsStructureErrorCount(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.URL.Query().Get("page") == "2":
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.Header().Set("X-Next-Page", "2")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":1,"name":"demo","path_with_namespace":"group/demo","default_branch":"main"}]`))
+		}
+	}))
+	defer server.Close()
+
+	t.Setenv("STACK_ATLAS_GITLAB_URL", server.URL)
+	t.Setenv("STACK_ATLAS_GITLAB_TOKEN", "test-token")
+
+	outPath := filepath.Join(t.TempDir(), "inventory.json")
+	var buf bytes.Buffer
+	code := run([]string{"-o", outPath}, &buf)
+	if code != 1 {
+		t.Fatalf("run() = %d, want 1 (project-listing page 2 fails; stderr: %s)", code, buf.String())
+	}
+	if !strings.Contains(buf.String(), "collection failed") {
+		t.Errorf("stderr = %q, want it to mention the collection failure", buf.String())
+	}
+	if !strings.Contains(buf.String(), "1 with structure errors") {
+		t.Errorf("stderr = %q, want the failed-run summary to also mention the structure-error count from the repository discovered on page 1", buf.String())
+	}
+}
+
 func TestRun_AllProjectsFlagOmitsMembershipFilter(t *testing.T) {
 	var gotQuery string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

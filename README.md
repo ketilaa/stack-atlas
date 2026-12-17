@@ -202,6 +202,11 @@ not require access to a real GitLab instance.
   only top-level structure (names/paths/types) is discovered.
 - Structure discovery is top-level only, not recursive — a file nested
   in a subfolder isn't seen yet.
+- Structure discovery fetches one repository at a time, sequentially —
+  on an instance with hundreds of repositories, total run time scales
+  linearly with repository count. Not optimized yet since it hasn't
+  been shown to be a real bottleneck; a bulk/concurrent fetch is a
+  candidate if it becomes one.
 - No scanning of build systems, containers, Kubernetes manifests,
   CI/CD, dependencies, or security indicators yet.
 - Only one Git provider's worth of behavior exists today, so the

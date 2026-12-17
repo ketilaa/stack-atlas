@@ -3,8 +3,6 @@ package gitlab
 import (
 	"context"
 	"fmt"
-	"net/url"
-	"strconv"
 )
 
 // ListTopLevelTree returns the top-level entries (files, directories, and
@@ -22,10 +20,8 @@ func (c *Client) ListTopLevelTree(ctx context.Context, projectID int, ref string
 }
 
 func (c *Client) listTreePage(ctx context.Context, projectID int, ref string, page int) ([]TreeEntry, string, error) {
-	q := url.Values{}
+	q := paginationQuery(page)
 	q.Set("ref", ref)
-	q.Set("per_page", strconv.Itoa(defaultPerPage))
-	q.Set("page", strconv.Itoa(page))
 
 	path := fmt.Sprintf("/api/v4/projects/%d/repository/tree", projectID)
 

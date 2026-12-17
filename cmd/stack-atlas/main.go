@@ -50,7 +50,7 @@ func run(args []string, stderr io.Writer) int {
 	}
 
 	if doc.Status != inventory.StatusSuccess {
-		fmt.Fprintf(stderr, "stack-atlas: collection failed: %v\n", doc.Errors)
+		fmt.Fprintf(stderr, "stack-atlas: collection failed: %v%s\n", doc.Errors, structureErrorSummary(doc.Repositories))
 		return 1
 	}
 
