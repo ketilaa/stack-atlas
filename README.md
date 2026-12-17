@@ -200,6 +200,14 @@ not require access to a real GitLab instance.
 See [`SECURITY.md`](SECURITY.md) for the vulnerability reporting
 process and the security properties Stack Atlas commits to.
 
+## Contributing
+
+All changes go through a PR against `main` (direct pushes are blocked)
+with CI and an agentic + human review before merge. See
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for the process and
+[`CLAUDE.md`](CLAUDE.md) for the module boundaries and engineering
+principles a change is expected to respect.
+
 ## License
 
 MIT — see `LICENSE`.

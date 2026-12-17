@@ -29,7 +29,11 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test ./...
+        # -count=1 disables the test result cache: internal/archtest
+        # shells out to `go list` to check the import graph, which Go's
+        # cache can't always see as a dependency, so a real violation
+        # could otherwise be masked by a stale cached pass.
+        run: go test -count=1 ./...
       - name: Lint install script
         run: shellcheck install.sh
 
