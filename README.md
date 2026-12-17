@@ -1,0 +1,168 @@
+# Stack Atlas
+
+Deterministic, evidence-backed technical discovery and inventory for
+software repositories and their infrastructure configuration.
+
+Stack Atlas inspects repositories on a Git provider and produces a
+structured, machine-readable inventory with clear provenance — built to
+support portfolio management, architecture/dependency mapping, technical
+debt assessment, change detection over time, and (optionally) AI-assisted
+analysis. The tool is useful on its own, independent of any LLM.
+
+> **Status:** early stage. This README describes what is actually
+> implemented today, plus near-term plans. See `docs/ROADMAP.md` for the
+> full hypothesized sequence of future increments — most of what is
+> described in "Vision" below is **not yet built**.
+
+## Vision
+
+The long-term goal is a generic, extensible inventory tool covering:
+repository metadata and activity, languages/frameworks, build systems and
+dependencies, container and Kubernetes/Helm/Kustomize configuration,
+CI/CD pipelines, application integrations, security/maintainability
+indicators, and cross-repository relationships — all deterministic,
+reproducible, and traceable to source.
+
+## Currently implemented
+
+- Connects to a GitLab instance (self-hosted or GitLab.com) via its REST
+  API.
+- Discovers all repositories (projects) accessible to the authenticated
+  identity, following pagination.
+- Collects a minimal metadata set per repository: provider ID, name,
+  full path/namespace, default branch, web URL, archived status, and last
+  activity timestamp.
+- Writes a versioned, structured JSON inventory (see `docs/SCHEMA.md`).
+- Reports collection failures (authentication, network, API errors)
+  clearly, without ever logging, printing, or writing the access token.
+
+**Not yet implemented:** cloning or reading repository contents, language
+or framework detection, Docker/Kubernetes/Helm analysis, CI/CD parsing,
+dependency extraction, cross-repository relationships, security
+indicators, AI-assisted analysis, and any Git provider other than
+GitLab. See `docs/ROADMAP.md`.
+
+## Prerequisites
+
+- Go 1.25 or later (to build from source).
+- Network access from wherever you run Stack Atlas to the target GitLab
+  instance's API.
+- A GitLab personal access token — see [GitLab token requirements](#gitlab-token-requirements).
+
+## Installation
+
+Build from source:
+
+```sh
+git clone https://github.com/ketilaa/stack-atlas.git
+cd stack-atlas
+go build -o stack-atlas ./cmd/stack-atlas
+```
+
+This produces a single `stack-atlas` binary with no runtime dependencies.
+
+## Configuration
+
+Stack Atlas is configured via environment variables (for secrets) and a
+command-line flag (for the non-secret output path). There is currently no
+configuration file — all configuration is flag/environment based.
+
+| Setting           | How to set it                       | Required | Notes                                              |
+|--------------------|--------------------------------------|----------|-----------------------------------------------------|
+| GitLab base URL     | `STACK_ATLAS_GITLAB_URL` env var     | yes      | e.g. `https://gitlab.example.com`. Trailing slash is trimmed automatically. |
+| GitLab access token | `STACK_ATLAS_GITLAB_TOKEN` env var   | yes      | Never pass this as a flag — flags can leak into shell history and process listings. |
+| Output path         | `-output` / `-o` flag                | no       | Defaults to `inventory.json`.                       |
+
+The token is only ever sent as the `PRIVATE-TOKEN` header on requests to
+the configured GitLab base URL. It is never written to the output file,
+never included in log output, and never included in error messages.
+
+### Self-hosted instances and TLS
+
+Stack Atlas does not disable TLS verification and uses your operating
+system's trust store. If your self-hosted GitLab instance uses a
+certificate from a private/internal CA, add that CA to your OS trust
+store, or (on Linux/macOS) point Go's standard library at it directly via
+the `SSL_CERT_FILE` or `SSL_CERT_DIR` environment variables — no code
+changes are required.
+
+## GitLab token requirements
+
+Create a **personal access token** (User Settings → Access Tokens) with:
+
+- Scope: **`read_api`** (read-only access to the REST API). Do not grant
+  `api` (read-write) or any administrative scope.
+- No special GitLab role is required beyond whatever role already grants
+  you visibility into the projects you want discovered (e.g. being a
+  member of those projects/groups).
+
+Stack Atlas only issues `GET` requests and never requests administrative
+endpoints.
+
+## Example invocation
+
+```sh
+export STACK_ATLAS_GITLAB_URL="https://gitlab.example.com"
+export STACK_ATLAS_GITLAB_TOKEN="glpat-xxxxxxxxxxxxxxxxxxxx"
+
+./stack-atlas -o inventory.json
+```
+
+On success, this prints a one-line summary to stderr and writes the
+inventory to `inventory.json`. Exit code is `0` on success, `1` if
+collection failed (see the written file's `errors` field for why), and
+`2` for a configuration problem (nothing is written in that case).
+
+## Example JSON output
+
+```json
+{
+  "schema_version": "1.0",
+  "provider": "gitlab",
+  "instance_url": "https://gitlab.example.com",
+  "collected_at": "2026-06-01T09:30:00Z",
+  "status": "success",
+  "errors": [],
+  "repositories": [
+    {
+      "provider": "gitlab",
+      "provider_id": "42",
+      "name": "payments-service",
+      "path_with_namespace": "platform/payments-service",
+      "default_branch": "main",
+      "web_url": "https://gitlab.example.com/platform/payments-service",
+      "archived": false,
+      "last_activity_at": "2026-05-28T14:12:03Z"
+    }
+  ]
+}
+```
+
+See `docs/SCHEMA.md` for the full field reference and determinism/error
+semantics.
+
+## Running tests
+
+```sh
+go test ./...
+```
+
+All tests run against mocked HTTP servers (`net/http/httptest`) and do
+not require access to a real GitLab instance.
+
+## Current limitations
+
+- GitLab only — no GitHub, Azure DevOps, or other provider support yet.
+- No configuration file — environment variables and flags only.
+- No retry/backoff for transient errors or GitLab rate limiting (HTTP
+  429 is currently surfaced as a plain collection failure).
+- No repository content access (cloning, file reads) — metadata only.
+- No scanning of build systems, containers, Kubernetes manifests,
+  CI/CD, dependencies, or security indicators yet.
+- Only one Git provider's worth of behavior exists today, so the
+  provider/inventory separation is informed by a single example and may
+  need to flex once a second provider or scanner is added.
+
+## License
+
+MIT — see `LICENSE`.

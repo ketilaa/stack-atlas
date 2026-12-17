@@ -1,0 +1,5 @@
+/stack-atlas
+*.exe
+*.test
+inventory.json
+.env

@@ -1,0 +1,125 @@
+package inventory_test
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/ketilaa/stack-atlas/internal/inventory"
+)
+
+func TestNewDocument_SetsMetadata(t *testing.T) {
+	collectedAt := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
+	repos := []inventory.Repository{
+		{Provider: "gitlab", ProviderID: "2", Name: "beta"},
+		{Provider: "gitlab", ProviderID: "1", Name: "alpha"},
+	}
+
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", collectedAt, repos, nil)
+
+	if doc.SchemaVersion == "" {
+		t.Error("SchemaVersion must be set")
+	}
+	if doc.Provider != "gitlab" {
+		t.Errorf("Provider = %q, want gitlab", doc.Provider)
+	}
+	if doc.InstanceURL != "https://gitlab.example.com" {
+		t.Errorf("InstanceURL = %q, want https://gitlab.example.com", doc.InstanceURL)
+	}
+	if doc.CollectedAt != "2026-01-15T12:00:00Z" {
+		t.Errorf("CollectedAt = %q, want RFC3339 UTC timestamp", doc.CollectedAt)
+	}
+	if doc.Status != inventory.StatusSuccess {
+		t.Errorf("Status = %q, want success", doc.Status)
+	}
+	if len(doc.Errors) != 0 {
+		t.Errorf("Errors = %v, want empty", doc.Errors)
+	}
+}
+
+func TestNewDocument_SortsRepositoriesForDeterminism(t *testing.T) {
+	repos := []inventory.Repository{
+		{Provider: "gitlab", ProviderID: "30", Name: "c"},
+		{Provider: "gitlab", ProviderID: "5", Name: "a"},
+		{Provider: "gitlab", ProviderID: "100", Name: "b"},
+	}
+
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), repos, nil)
+
+	got := []string{doc.Repositories[0].ProviderID, doc.Repositories[1].ProviderID, doc.Repositories[2].ProviderID}
+	want := []string{"5", "30", "100"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("Repositories[%d].ProviderID = %q, want %q (order: %v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestNewDocument_WithErrorsReportsFailedStatus(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), nil, []string{"gitlab: authentication failed"})
+
+	if doc.Status != inventory.StatusFailed {
+		t.Errorf("Status = %q, want failed", doc.Status)
+	}
+	if len(doc.Errors) != 1 {
+		t.Fatalf("got %d errors, want 1", len(doc.Errors))
+	}
+}
+
+func TestNewDocument_NilRepositoriesMarshalAsEmptyArray(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), nil, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+	if string(raw["repositories"]) != "[]" {
+		t.Errorf(`repositories = %s, want []`, raw["repositories"])
+	}
+}
+
+func TestDocument_JSONFieldNames(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{
+			Provider:          "gitlab",
+			ProviderID:        "42",
+			Name:              "example",
+			PathWithNamespace: "group/example",
+			DefaultBranch:     "main",
+			WebURL:            "https://gitlab.example.com/group/example",
+			Archived:          false,
+			LastActivityAt:    "2026-01-01T00:00:00Z",
+		},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+
+	for _, field := range []string{"schema_version", "provider", "instance_url", "collected_at", "status", "repositories"} {
+		if _, ok := raw[field]; !ok {
+			t.Errorf("expected top-level field %q in JSON output", field)
+		}
+	}
+
+	var repos []map[string]json.RawMessage
+	if err := json.Unmarshal(raw["repositories"], &repos); err != nil {
+		t.Fatalf("Unmarshal(repositories) returned error: %v", err)
+	}
+	for _, field := range []string{"provider", "provider_id", "name", "path_with_namespace", "default_branch", "web_url", "archived", "last_activity_at"} {
+		if _, ok := repos[0][field]; !ok {
+			t.Errorf("expected repository field %q in JSON output", field)
+		}
+	}
+}
