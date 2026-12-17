@@ -89,29 +89,49 @@ func paginationQuery(page int) url.Values {
 	return q
 }
 
+// doRequest issues an authenticated GET request and returns the raw
+// response once it's confirmed successful (status 2xx). accept sets the
+// Accept header if non-empty - callers reading JSON pass
+// "application/json"; callers reading raw file content pass "" to send
+// no preference. The caller is responsible for closing resp.Body and
+// reading it however it needs to - shared by every GitLab endpoint this
+// client calls, regardless of response shape.
+func (c *Client) doRequest(ctx context.Context, endpoint, accept string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("gitlab: building request: %w", err)
+	}
+	req.Header.Set("PRIVATE-TOKEN", c.token)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("gitlab: request to %s failed: %w", c.baseURL, redactError(err, c.token))
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		resp.Body.Close()
+		return nil, ErrAuthentication
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
+		return nil, &APIError{StatusCode: resp.StatusCode}
+	}
+
+	return resp, nil
+}
+
 // doGet issues an authenticated GET request and decodes a JSON response
 // into dst, returning the X-Next-Page header for pagination. Shared by
 // every paginated GitLab list endpoint this client calls.
 func (c *Client) doGet(ctx context.Context, endpoint string, dst any) (nextPage string, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	resp, err := c.doRequest(ctx, endpoint, "application/json")
 	if err != nil {
-		return "", fmt.Errorf("gitlab: building request: %w", err)
-	}
-	req.Header.Set("PRIVATE-TOKEN", c.token)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("gitlab: request to %s failed: %w", c.baseURL, redactError(err, c.token))
+		return "", err
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return "", ErrAuthentication
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", &APIError{StatusCode: resp.StatusCode}
-	}
 
 	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
 		return "", fmt.Errorf("gitlab: decoding response: %w", err)

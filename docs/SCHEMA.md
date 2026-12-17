@@ -30,6 +30,16 @@ incompatible changes can be detected by consumers.
       ],
       "ecosystems": [
         { "name": "go", "evidence": ["go.mod"] }
+      ],
+      "dockerfiles": [
+        {
+          "path": "Dockerfile",
+          "stages": [
+            { "name": "builder", "base_image": "golang:1.25-alpine" },
+            { "base_image": "alpine:3.20" }
+          ],
+          "exposed_ports": ["8080"]
+        }
       ]
     },
     {
@@ -42,7 +52,8 @@ incompatible changes can be detected by consumers.
       "archived": false,
       "last_activity_at": "2024-02-01T00:00:00Z",
       "top_level_entries": [],
-      "ecosystems": []
+      "ecosystems": [],
+      "dockerfiles": []
     },
     {
       "provider": "gitlab",
@@ -56,7 +67,9 @@ incompatible changes can be detected by consumers.
       "top_level_entries": [],
       "structure_error": "gitlab: API request failed with status 404",
       "ecosystems": [],
-      "ecosystem_detection_error": "gitlab: API request failed with status 404"
+      "ecosystem_detection_error": "gitlab: API request failed with status 404",
+      "dockerfiles": [],
+      "dockerfile_analysis_error": "gitlab: API request failed with status 404"
     },
     {
       "provider": "gitlab",
@@ -72,7 +85,8 @@ incompatible changes can be detected by consumers.
       ],
       "ecosystems": [
         { "name": "jvm", "evidence": ["backend/src/pom.xml"] }
-      ]
+      ],
+      "dockerfiles": []
     }
   ]
 }
@@ -106,6 +120,8 @@ incompatible changes can be detected by consumers.
 | `structure_error`     | string  | Present only if fetching this repository's structure failed. Omitted entirely on success — including for a genuinely empty repository, which is a fact, not a failure. |
 | `ecosystems`          | array   | Detected build-system/language ecosystems. Always present (an empty array when none were detected — see below). |
 | `ecosystem_detection_error` | string | Present only if ecosystem detection itself failed (couldn't fetch the data needed, not "found nothing"). Omitted on success, including when detection genuinely confirmed no evidence exists. |
+| `dockerfiles`         | array   | Parsed Dockerfiles found at the repository root. Always present (an empty array when none were found). |
+| `dockerfile_analysis_error` | string | Present only if a Dockerfile was found but its content couldn't be fetched or read. Omitted on success, including when there's genuinely no Dockerfile at the root. |
 
 ### Top-level entry fields
 
@@ -170,6 +186,55 @@ treated as systemic (same token, every call) and stops the search
 immediately, short-circuiting remaining repositories' detection too —
 matching `structure_error`'s existing authentication short-circuit.
 
+### Dockerfile fields
+
+| Field           | Type   | Description                                                           |
+|-----------------|--------|-------------------------------------------------------------------------|
+| `path`          | string | Which Dockerfile this is (a repository can have more than one, e.g. `"Dockerfile"` and `"Dockerfile.ci"`). |
+| `stages`        | array  | One entry per `FROM` instruction, **in the Dockerfile's own order** — unlike most arrays in this schema, stage order is not sorted, because the build sequence it reflects is itself meaningful information. |
+| `exposed_ports` | string[] | Every port from every `EXPOSE` instruction, deduplicated and sorted. Kept as literal strings (e.g. `"8080"`, `"9090/udp"`), not parsed into numbers, since `EXPOSE` can specify a protocol suffix or an unresolved build variable. |
+
+### Dockerfile stage fields
+
+| Field        | Type   | Description                                                                 |
+|--------------|--------|-------------------------------------------------------------------------------|
+| `name`       | string | The stage's `AS <name>` alias, if any. Omitted for an unnamed stage.        |
+| `base_image` | string | The image reference exactly as written after `FROM`. This is captured literally even when it actually refers to an earlier named stage rather than an external registry image (e.g. `FROM builder AS final`) — that distinction isn't resolved here. |
+
+### Dockerfile analysis
+
+Dockerfile discovery looks for files named exactly `Dockerfile` or
+matching `Dockerfile.<suffix>` (e.g. `Dockerfile.dev`). It checks the
+repository root first (free — already fetched); if that finds none and
+the repository has commits, it falls back to the same adaptive, bounded
+subdirectory search ecosystem detection uses, stopping as soon as one
+directory's entries contain a Dockerfile-named file. It is its own
+independent search, not shared with ecosystem detection's — for a
+repository with neither kind of evidence at the root, both detectors
+end up walking the same subdirectories separately. That redundancy is
+an accepted cost of keeping the two detectors decoupled rather than
+merging them into one combined walk; revisit if it ever proves to
+matter in practice.
+
+Parsing itself is a line-based scan, not a full Dockerfile parser:
+multi-line (backslash-continued) `FROM`/`EXPOSE` instructions aren't
+handled, and build-arg substitution (e.g. `FROM $BASE_IMAGE`) is
+captured literally rather than resolved — both deliberate
+simplifications, since real-world Dockerfiles overwhelmingly write
+these two instructions on a single line without variable substitution.
+
+The same facts/unknowns/failures distinction applies here as elsewhere:
+if a Dockerfile-named file is found but its content can't be fetched,
+that's reported as `dockerfile_analysis_error` (unknown), not treated
+as "no Dockerfile." If a repository has multiple Dockerfile candidates
+and only some fail to fetch, the ones that succeeded are still reported
+without an error — partial evidence is still evidence. Detection is
+skipped entirely (not attempted) when the root structure fetch itself
+already failed, reusing that same error rather than attempting a
+pointless fetch with no reliable file list to search. An authentication
+failure stops analysis immediately and is treated as systemic, exactly
+like `structure_error`/`ecosystem_detection_error`'s own short-circuit.
+
 ### Empty repositories
 
 A repository with no commits yet has no default branch. Stack Atlas
@@ -192,12 +257,17 @@ collection happened, not a property of the source data. Given the same
 repositories and metadata on the provider side, every other field is
 identical between runs, including ordering: `repositories` is sorted by
 `provider_id`, each repository's `top_level_entries` is sorted by
-`path`, and `ecosystems` is sorted by `name` (with each ecosystem's
-`evidence` sorted too) — none of these rely on whatever order the
-provider's API happened to return results in (GitLab's tree API in
-particular documents no guaranteed stable order). This is what makes two
-inventory snapshots diffable: an unrelated reordering in the provider's
-response never shows up as a spurious change.
+`path`, `ecosystems` is sorted by `name` (with each ecosystem's
+`evidence` sorted too), and `dockerfiles` is sorted by `path` (with
+each Dockerfile's `exposed_ports` sorted too) — none of these rely on
+whatever order the provider's API happened to return results in
+(GitLab's tree API in particular documents no guaranteed stable order).
+The one deliberate exception is a Dockerfile's `stages`: that order is
+the build sequence itself, not an artifact of API response order, so
+reordering it would destroy real information rather than protect
+against noise. This is what makes two inventory snapshots diffable: an
+unrelated reordering in the provider's response never shows up as a
+spurious change.
 
 ## Partial and failed collection
 
@@ -213,13 +283,14 @@ result rather than always being empty.
 
 This schema deliberately only models what's been collected so far:
 repository identity/metadata (increment 1), top-level repository
-structure (increment 2), and detected build/language ecosystems
-(increment 3). It is expected to grow additive fields (e.g. CI
-configuration, dependency facts) in later increments without requiring
-a schema version bump, as long as existing fields keep their meaning. A
-breaking change (renaming or removing a field, changing its type or
-semantics) will bump `schema_version`. `ecosystems` is itself an example
-of the pattern continuing: increment 3 read `top_level_entries` as
-evidence rather than re-fetching repository structure on its own, and
-later increments (e.g. Dockerfile or dependency analysis) are expected
-to read `ecosystems`/`top_level_entries` the same way.
+structure (increment 2), detected build/language ecosystems
+(increment 3), and parsed Dockerfiles (increment 4). It is expected to
+grow additive fields (e.g. Kubernetes manifests, dependency facts) in
+later increments without requiring a schema version bump, as long as
+existing fields keep their meaning. A breaking change (renaming or
+removing a field, changing its type or semantics) will bump
+`schema_version`. `dockerfiles` is itself an example of the pattern
+continuing: increment 4 read `top_level_entries` as evidence rather
+than re-fetching repository structure on its own, and later increments
+are expected to keep reading `ecosystems`/`dockerfiles`/
+`top_level_entries` the same way.

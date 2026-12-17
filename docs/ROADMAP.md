@@ -54,11 +54,30 @@ change as earlier increments reveal better next steps.
    components at different depths may not have all of them detected -
    that's increment 11's concern (sub-repository granularity), not
    this one's.
+4. **Dockerfile analysis.** Parses Dockerfiles for build stages (base
+   images, `AS` names, in file order since the build sequence is
+   itself meaningful) and exposed ports (deduplicated, sorted), as a
+   pure line-based scan in `internal/detect`. Uses the same root-first,
+   adaptive-bounded-fallback-search pattern as (3) — extracted into a
+   shared `walkSubdirectories` helper once Dockerfile discovery became
+   a second real caller needing it, per a direct instruction mid-
+   implementation ("I know docker-files are present in subfolders. You
+   might as well descend now") rather than waiting for a separate
+   future increment the way (3)'s fallback was added after (2) shipped
+   root-only. See `docs/SCHEMA.md`'s "Dockerfile analysis" section.
+
+   Known, deliberately deferred: parsing is line-based, not a full
+   Dockerfile parser (no multi-line/backslash-continued instructions,
+   no build-arg substitution). The fallback search is independent per
+   detector, not shared between ecosystem detection and Dockerfile
+   discovery - a repository with neither kind of evidence at its root
+   gets walked twice. Accepted as the cost of keeping the two
+   decoupled; worth merging into one combined walk only if a third
+   detector needing the same pattern shows up and makes the redundancy
+   actually expensive.
 
 ## Hypothesized next increments
 
-4. **Dockerfile analysis.** Parse Dockerfiles for base images, exposed
-   ports, and build stages.
 5. **Kubernetes manifest analysis.** Discover and parse plain Kubernetes
    YAML manifests, plus OpenShift-specific resources (e.g. Routes,
    Templates under `openshift/`) — real inventory data showed these

@@ -1,7 +1,8 @@
 // Package detect contains pure, provider-independent logic for deriving
-// build-system/language/framework evidence from repository structure
-// already collected elsewhere (internal/inventory.Entry). It has no I/O
-// of its own - any network calls needed to gather deeper evidence belong
+// facts from repository structure or content already collected
+// elsewhere (e.g. ecosystem evidence from internal/inventory.Entry,
+// Dockerfile stages/ports from raw file bytes). It has no I/O of its
+// own - any network calls needed to gather the data it analyzes belong
 // to internal/discovery, which owns orchestration.
 package detect
 

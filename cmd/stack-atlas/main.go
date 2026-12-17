@@ -63,7 +63,8 @@ func run(args []string, stderr io.Writer) int {
 // error counts are non-zero, or "" if none are.
 func errorSummaries(repos []inventory.Repository) string {
 	return errorCountSummary(repos, "structure errors", func(r inventory.Repository) bool { return r.StructureError != "" }) +
-		errorCountSummary(repos, "ecosystem detection errors", func(r inventory.Repository) bool { return r.EcosystemDetectionError != "" })
+		errorCountSummary(repos, "ecosystem detection errors", func(r inventory.Repository) bool { return r.EcosystemDetectionError != "" }) +
+		errorCountSummary(repos, "dockerfile analysis errors", func(r inventory.Repository) bool { return r.DockerfileAnalysisError != "" })
 }
 
 // errorCountSummary returns a parenthetical like " (2 with <label>)" when

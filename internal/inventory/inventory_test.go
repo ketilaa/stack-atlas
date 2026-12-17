@@ -336,3 +336,130 @@ func TestNewDocument_SortsEcosystemsAndEvidenceForDeterminism(t *testing.T) {
 		t.Errorf("go Evidence order = %v, want [backend/go.mod, go.mod]", eco[0].Evidence)
 	}
 }
+
+func TestDockerfile_JSONFieldNames(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{
+			Provider:   "gitlab",
+			ProviderID: "1",
+			Name:       "example",
+			Dockerfiles: []inventory.Dockerfile{
+				{
+					Path:         "Dockerfile",
+					Stages:       []inventory.DockerfileStage{{Name: "builder", BaseImage: "golang:1.25"}},
+					ExposedPorts: []string{"8080"},
+				},
+			},
+		},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []struct {
+			Dockerfiles []map[string]json.RawMessage `json:"dockerfiles"`
+		} `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+
+	df := raw.Repositories[0].Dockerfiles[0]
+	for _, field := range []string{"path", "stages", "exposed_ports"} {
+		if _, ok := df[field]; !ok {
+			t.Errorf("expected dockerfile field %q in JSON output", field)
+		}
+	}
+
+	var stages []map[string]json.RawMessage
+	if err := json.Unmarshal(df["stages"], &stages); err != nil {
+		t.Fatalf("Unmarshal(stages) returned error: %v", err)
+	}
+	for _, field := range []string{"name", "base_image"} {
+		if _, ok := stages[0][field]; !ok {
+			t.Errorf("expected stage field %q in JSON output", field)
+		}
+	}
+}
+
+func TestDocument_NilDockerfilesMarshalAsEmptyArray(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{Provider: "gitlab", ProviderID: "1", Name: "example"},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []map[string]json.RawMessage `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+	if string(raw.Repositories[0]["dockerfiles"]) != "[]" {
+		t.Errorf(`dockerfiles = %s, want []`, raw.Repositories[0]["dockerfiles"])
+	}
+}
+
+func TestDocument_DockerfileAnalysisErrorOmittedWhenEmpty(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{Provider: "gitlab", ProviderID: "1", Name: "ok", DockerfileAnalysisError: ""},
+		{Provider: "gitlab", ProviderID: "2", Name: "broken", DockerfileAnalysisError: "gitlab: API request failed with status 404"},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []map[string]json.RawMessage `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+	if _, ok := raw.Repositories[0]["dockerfile_analysis_error"]; ok {
+		t.Errorf("dockerfile_analysis_error present for a repository with no error: %s", raw.Repositories[0]["dockerfile_analysis_error"])
+	}
+	if string(raw.Repositories[1]["dockerfile_analysis_error"]) != `"gitlab: API request failed with status 404"` {
+		t.Errorf("dockerfile_analysis_error = %s, want the error message quoted", raw.Repositories[1]["dockerfile_analysis_error"])
+	}
+}
+
+func TestNewDocument_DockerfilesSortedByPathButStagesPreserveOrder(t *testing.T) {
+	repos := []inventory.Repository{
+		{
+			Provider:   "gitlab",
+			ProviderID: "1",
+			Name:       "example",
+			Dockerfiles: []inventory.Dockerfile{
+				{
+					Path: "backend/Dockerfile",
+					Stages: []inventory.DockerfileStage{
+						{Name: "final", BaseImage: "nginx:1.27"},
+						{Name: "builder", BaseImage: "node:20"},
+					},
+				},
+				{Path: "Dockerfile"},
+			},
+		},
+	}
+
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), repos, nil)
+
+	df := doc.Repositories[0].Dockerfiles
+	if len(df) != 2 || df[0].Path != "Dockerfile" || df[1].Path != "backend/Dockerfile" {
+		t.Fatalf("Dockerfiles order = %+v, want sorted by path", df)
+	}
+	// Stage order within a Dockerfile must NOT be reordered - it reflects
+	// the build sequence, which is itself meaningful.
+	stages := df[1].Stages
+	if len(stages) != 2 || stages[0].Name != "final" || stages[1].Name != "builder" {
+		t.Errorf("Stages order = %+v, want preserved as given (not sorted)", stages)
+	}
+}
