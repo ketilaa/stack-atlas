@@ -51,7 +51,15 @@ GitLab. See `docs/ROADMAP.md`.
 
 ## Installation
 
-Build from source:
+### Prebuilt binary
+
+Every push to `main` that passes CI publishes `linux`/`darwin` (amd64 and
+arm64) binaries to the repository's **`latest` pre-release** on the
+GitHub Releases page (overwritten on each successful build — not a
+versioned release). Download the archive matching your platform, extract
+it, and run the `stack-atlas` binary inside.
+
+### Build from source
 
 ```sh
 git clone https://github.com/ketilaa/stack-atlas.git
