@@ -1,9 +1,8 @@
 name: release
 
-# Push-to-main only: this workflow builds and publishes binaries, and
-# must never run on a PR. PR validation lives in ci.yml instead - keeping
-# them as separate, separately-named workflows means the GitHub Actions
-# run list itself shows which runs actually released something.
+# Push-to-main only, deliberately no pull_request trigger - see
+# CONTRIBUTING.md's "Branching and PRs" section for why this is split
+# from ci.yml.
 on:
   push:
     branches: [main]

@@ -3,8 +3,8 @@ name: ci
 on:
   pull_request:
     branches: [main]
-  # Lets release.yml call this workflow's `test` job directly on push to
-  # main, instead of duplicating its steps - one definition, reused.
+  # Reused by release.yml via workflow_call - see CONTRIBUTING.md's
+  # "Branching and PRs" section for why these are split.
   workflow_call:
 
 permissions:
