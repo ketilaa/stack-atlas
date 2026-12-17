@@ -167,6 +167,36 @@ func TestRun_SummaryMentionsDockerfileAnalysisErrorCount(t *testing.T) {
 	}
 }
 
+func TestRun_SummaryMentionsKubernetesAnalysisErrorCount(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/tree") && r.URL.Query().Get("path") == "kubernetes":
+			w.WriteHeader(http.StatusInternalServerError)
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"}]`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":1,"name":"demo","path_with_namespace":"group/demo","default_branch":"main"}]`))
+		}
+	}))
+	defer server.Close()
+
+	t.Setenv("STACK_ATLAS_GITLAB_URL", server.URL)
+	t.Setenv("STACK_ATLAS_GITLAB_TOKEN", "test-token")
+
+	outPath := filepath.Join(t.TempDir(), "inventory.json")
+	var buf bytes.Buffer
+	code := run([]string{"-o", outPath}, &buf)
+	if code != 0 {
+		t.Fatalf("run() = %d, want 0 (a per-repo Kubernetes-analysis error must not fail the run; stderr: %s)", code, buf.String())
+	}
+	if !strings.Contains(buf.String(), "1 with kubernetes analysis errors") {
+		t.Errorf("stderr = %q, want it to mention the kubernetes-analysis-error count", buf.String())
+	}
+}
+
 func TestRun_FailedRunSummaryAlsoMentionsStructureErrorCount(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

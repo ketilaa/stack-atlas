@@ -64,7 +64,8 @@ func run(args []string, stderr io.Writer) int {
 func errorSummaries(repos []inventory.Repository) string {
 	return errorCountSummary(repos, "structure errors", func(r inventory.Repository) bool { return r.StructureError != "" }) +
 		errorCountSummary(repos, "ecosystem detection errors", func(r inventory.Repository) bool { return r.EcosystemDetectionError != "" }) +
-		errorCountSummary(repos, "dockerfile analysis errors", func(r inventory.Repository) bool { return r.DockerfileAnalysisError != "" })
+		errorCountSummary(repos, "dockerfile analysis errors", func(r inventory.Repository) bool { return r.DockerfileAnalysisError != "" }) +
+		errorCountSummary(repos, "kubernetes analysis errors", func(r inventory.Repository) bool { return r.KubernetesAnalysisError != "" })
 }
 
 // errorCountSummary returns a parenthetical like " (2 with <label>)" when

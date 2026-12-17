@@ -18,8 +18,14 @@ obvious from reading any single file.
    logged/printed/written, and the HTTP client never follows redirects
    (see `internal/provider/gitlab/client.go`) so a token can't be
    forwarded to an unintended host.
-6. Minimal dependencies — the module has zero third-party Go
-   dependencies by design; think twice before adding one.
+6. Minimal dependencies — think twice before adding a third-party Go
+   dependency. The one justified exception so far is `gopkg.in/yaml.v3`
+   (Kubernetes manifest parsing): hand-rolling a YAML parser the way
+   Dockerfile parsing hand-rolls a line scanner would be unsafe given
+   YAML's real complexity (multi-document, anchors, quoting), and it
+   has no heavyweight transitive dependencies of its own. That's the
+   bar for the next one too - not "a library exists," but "hand-rolling
+   this specific thing would be unsafe or unreasonably complex."
 7. No speculative abstractions. The provider/inventory/discovery
    package split exists because there's a real seam there today, not
    because a second provider is imminent — don't add a plugin
@@ -35,11 +41,11 @@ obvious from reading any single file.
 - `internal/inventory` — the versioned, provider-agnostic output
   schema. Never imports a provider package.
 - `internal/detect` — pure logic deriving facts (currently: ecosystem
-  detection, Dockerfile parsing) from already-fetched data (structure
-  entries, raw file bytes). No I/O of its own, and never imports a
-  provider package — if a detector needs more evidence than it was
-  given, that's `internal/discovery`'s job to go fetch, not this
-  package's.
+  detection, Dockerfile parsing, Kubernetes/OpenShift manifest parsing)
+  from already-fetched data (structure entries, raw file bytes). No I/O
+  of its own, and never imports a provider package — if a detector
+  needs more evidence than it was given, that's `internal/discovery`'s
+  job to go fetch, not this package's.
 - `internal/discovery` — the only package allowed to import both a
   provider package and `internal/inventory`; it's where the mapping
   from provider-specific to generic happens, and where any extra I/O

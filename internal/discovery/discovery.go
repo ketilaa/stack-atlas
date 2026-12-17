@@ -49,10 +49,13 @@ const maxSearchDirs = 200
 //
 // For each discovered repository, Run also fetches its top-level
 // repository structure, detects build-system/language ecosystems
-// (Repository.Ecosystems), and parses any Dockerfiles found at the
-// repository root (Repository.Dockerfiles). A single repository's
-// failure in any of these never fails the overall run - the rest of an
-// otherwise-successful discovery is still useful evidence.
+// (Repository.Ecosystems), parses any Dockerfiles found at the
+// repository root (Repository.Dockerfiles), and parses any Kubernetes/
+// OpenShift manifests found in a root-level kubernetes/, k8s/, or
+// openshift/ directory (Repository.KubernetesManifests). A single
+// repository's failure in any of these never fails the overall run -
+// the rest of an otherwise-successful discovery is still useful
+// evidence.
 func Run(ctx context.Context, client *gitlab.Client, instanceURL string, collectedAt time.Time) inventory.Document {
 	projects, err := client.ListProjects(ctx)
 
@@ -76,10 +79,11 @@ func Run(ctx context.Context, client *gitlab.Client, instanceURL string, collect
 }
 
 // processRepository runs every per-repository phase (structure fetch,
-// ecosystem detection, Dockerfile analysis) for p, propagating a
-// systemic authentication failure across phases and back to the caller
-// so later repositories (and later phases of this one) stop attempting
-// further calls with a token already known to be rejected.
+// ecosystem detection, Dockerfile analysis, Kubernetes manifest
+// analysis) for p, propagating a systemic authentication failure across
+// phases and back to the caller so later repositories (and later
+// phases of this one) stop attempting further calls with a token
+// already known to be rejected.
 func processRepository(ctx context.Context, client *gitlab.Client, p gitlab.Project, authFailed bool) (inventory.Repository, bool) {
 	repo := mapRepository(p)
 
@@ -113,6 +117,14 @@ func processRepository(ctx context.Context, client *gitlab.Client, p gitlab.Proj
 		ctx, client, p, repo.TopLevelEntries, repo.StructureError, structureOK, authFailed,
 	)
 	if dockerAuthFailed {
+		authFailed = true
+	}
+
+	var k8sAuthFailed bool
+	repo.KubernetesManifests, repo.KubernetesAnalysisError, k8sAuthFailed = analyzeKubernetesManifests(
+		ctx, client, p, repo.TopLevelEntries, repo.StructureError, structureOK, authFailed,
+	)
+	if k8sAuthFailed {
 		authFailed = true
 	}
 
@@ -352,6 +364,116 @@ func dockerfileCandidatesDeeper(ctx context.Context, client *gitlab.Client, p gi
 // "dockerfile") actually matter.
 func looksLikeDockerfile(name string) bool {
 	return name == "Dockerfile" || strings.HasPrefix(name, "Dockerfile.")
+}
+
+// kubernetesDirectoryNames are the confirmed real-world conventions for
+// where Kubernetes/OpenShift manifests live. Unlike Dockerfiles, there
+// is no confirmed evidence yet that these are ever nested below the
+// repository root, so discovery is deliberately root-level only for
+// now - no bounded fallback search, mirroring how every other detector
+// in this project started conservatively before evidence justified
+// going deeper.
+var kubernetesDirectoryNames = map[string]bool{
+	"kubernetes": true,
+	"k8s":        true,
+	"openshift":  true,
+}
+
+// analyzeKubernetesManifests finds root-level directories named
+// "kubernetes", "k8s", or "openshift", lists each one's immediate
+// contents, and parses any .yaml/.yml files found there. A file that
+// fetches successfully but doesn't parse as a Kubernetes-shaped
+// document (missing apiVersion/kind, or a Helm template) contributes
+// nothing - that's not evidence, not a failure, and Helm/Kustomize
+// awareness is a separate, later roadmap item.
+//
+// A directory-listing or file-fetch failure is tracked the same way
+// analyzeDockerfiles tracks candidate failures: skipped so other
+// candidates still get a chance, and only surfaced as
+// KubernetesAnalysisError if nothing at all was found successfully.
+func analyzeKubernetesManifests(
+	ctx context.Context,
+	client *gitlab.Client,
+	p gitlab.Project,
+	rootEntries []inventory.Entry,
+	structureError string,
+	structureOK bool,
+	authFailed bool,
+) (manifests []inventory.KubernetesManifest, analysisError string, newAuthFailure bool) {
+	if authFailed {
+		return []inventory.KubernetesManifest{}, describeError(gitlab.ErrAuthentication), false
+	}
+	if !structureOK {
+		return []inventory.KubernetesManifest{}, structureError, false
+	}
+
+	var dirs []inventory.Entry
+	for _, e := range rootEntries {
+		if e.Type == "directory" && kubernetesDirectoryNames[e.Name] {
+			dirs = append(dirs, e)
+		}
+	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Path < dirs[j].Path })
+	if len(dirs) == 0 {
+		return []inventory.KubernetesManifest{}, "", false
+	}
+
+	var candidates []inventory.Entry
+	var firstErr error
+	for _, dir := range dirs {
+		tree, err := client.ListTree(ctx, p.ID, p.DefaultBranch, dir.Path)
+		if err != nil {
+			if errors.Is(err, gitlab.ErrAuthentication) {
+				return []inventory.KubernetesManifest{}, describeError(err), true
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		candidates = append(candidates, yamlFiles(mapEntries(tree))...)
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Path < candidates[j].Path })
+
+	var found []inventory.KubernetesManifest
+	for _, c := range candidates {
+		content, err := client.GetRawFile(ctx, p.ID, p.DefaultBranch, c.Path)
+		if err != nil {
+			if errors.Is(err, gitlab.ErrAuthentication) {
+				return found, describeError(err), true
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+
+		resources := detect.ParseKubernetesManifest(content)
+		if len(resources) == 0 {
+			continue
+		}
+		found = append(found, inventory.KubernetesManifest{Path: c.Path, Resources: resources})
+	}
+
+	if firstErr != nil && len(found) == 0 {
+		return []inventory.KubernetesManifest{}, describeError(firstErr), false
+	}
+	if found == nil {
+		found = []inventory.KubernetesManifest{}
+	}
+	return found, "", false
+}
+
+// yamlFiles returns the .yaml/.yml file entries in entries (not
+// recursive - entries from one directory level).
+func yamlFiles(entries []inventory.Entry) []inventory.Entry {
+	var files []inventory.Entry
+	for _, e := range entries {
+		if e.Type == "file" && (strings.HasSuffix(e.Name, ".yaml") || strings.HasSuffix(e.Name, ".yml")) {
+			files = append(files, e)
+		}
+	}
+	return files
 }
 
 // directoryPaths returns the directory entries from entries, excluding

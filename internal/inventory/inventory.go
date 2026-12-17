@@ -47,21 +47,35 @@ const (
 // DockerfileAnalysisError is set only if a Dockerfile was found but its
 // content couldn't be fetched or read; it doesn't affect the Document-
 // level Status either.
+//
+// KubernetesManifests is always present (an empty array when none were
+// found - a fact). Discovery only looks inside root-level directories
+// conventionally named "kubernetes", "k8s", or "openshift" (confirmed
+// real-world convention; no bounded fallback search yet, unlike
+// ecosystem/Dockerfile discovery - there's no evidence yet that these
+// directories are ever nested). A file inside one of those directories
+// that doesn't parse as a Kubernetes-shaped document (missing
+// apiVersion/kind, or a Helm template with unresolved {{ }} syntax) is
+// silently not evidence, not an error. KubernetesAnalysisError is set
+// only if a candidate file was found but couldn't be fetched; it
+// doesn't affect the Document-level Status either.
 type Repository struct {
-	Provider                string       `json:"provider"`
-	ProviderID              string       `json:"provider_id"`
-	Name                    string       `json:"name"`
-	PathWithNamespace       string       `json:"path_with_namespace"`
-	DefaultBranch           string       `json:"default_branch"`
-	WebURL                  string       `json:"web_url"`
-	Archived                bool         `json:"archived"`
-	LastActivityAt          string       `json:"last_activity_at"`
-	TopLevelEntries         []Entry      `json:"top_level_entries"`
-	StructureError          string       `json:"structure_error,omitempty"`
-	Ecosystems              []Ecosystem  `json:"ecosystems"`
-	EcosystemDetectionError string       `json:"ecosystem_detection_error,omitempty"`
-	Dockerfiles             []Dockerfile `json:"dockerfiles"`
-	DockerfileAnalysisError string       `json:"dockerfile_analysis_error,omitempty"`
+	Provider                string               `json:"provider"`
+	ProviderID              string               `json:"provider_id"`
+	Name                    string               `json:"name"`
+	PathWithNamespace       string               `json:"path_with_namespace"`
+	DefaultBranch           string               `json:"default_branch"`
+	WebURL                  string               `json:"web_url"`
+	Archived                bool                 `json:"archived"`
+	LastActivityAt          string               `json:"last_activity_at"`
+	TopLevelEntries         []Entry              `json:"top_level_entries"`
+	StructureError          string               `json:"structure_error,omitempty"`
+	Ecosystems              []Ecosystem          `json:"ecosystems"`
+	EcosystemDetectionError string               `json:"ecosystem_detection_error,omitempty"`
+	Dockerfiles             []Dockerfile         `json:"dockerfiles"`
+	DockerfileAnalysisError string               `json:"dockerfile_analysis_error,omitempty"`
+	KubernetesManifests     []KubernetesManifest `json:"kubernetes_manifests"`
+	KubernetesAnalysisError string               `json:"kubernetes_analysis_error,omitempty"`
 }
 
 // Entry is a single top-level repository entry, normalized to a
@@ -102,6 +116,28 @@ type Dockerfile struct {
 type DockerfileStage struct {
 	Name      string `json:"name,omitempty"`
 	BaseImage string `json:"base_image"`
+}
+
+// KubernetesManifest is a single YAML file found to contain at least
+// one Kubernetes/OpenShift-shaped document. Path identifies which file
+// this is, since a repository can have more than one.
+type KubernetesManifest struct {
+	Path      string               `json:"path"`
+	Resources []KubernetesResource `json:"resources"`
+}
+
+// KubernetesResource is a single document within a KubernetesManifest -
+// one YAML file can contain multiple (separated by "---"). Images lists
+// every container/initContainer image referenced anywhere in the
+// document's spec, found generically (not via per-Kind-specific paths),
+// so OpenShift and future workload kinds are covered without needing to
+// be named individually.
+type KubernetesResource struct {
+	APIVersion string   `json:"api_version"`
+	Kind       string   `json:"kind"`
+	Name       string   `json:"name"`
+	Namespace  string   `json:"namespace,omitempty"`
+	Images     []string `json:"images"`
 }
 
 // Document is the top-level, versioned inventory output.
@@ -147,6 +183,19 @@ func NewDocument(provider, instanceURL string, collectedAt time.Time, repos []Re
 			dockerfiles[j].Stages = unsortedCopy(dockerfiles[j].Stages)
 		}
 		sorted[i].Dockerfiles = dockerfiles
+
+		manifests := sortedCopy(sorted[i].KubernetesManifests, func(a, b KubernetesManifest) bool { return a.Path < b.Path })
+		for j := range manifests {
+			// Resources are deliberately not sorted - their order is
+			// the multi-document YAML file's own order, which is
+			// meaningful the same way a Dockerfile's Stages are.
+			resources := unsortedCopy(manifests[j].Resources)
+			for k := range resources {
+				resources[k].Images = sortedCopy(resources[k].Images, func(a, b string) bool { return a < b })
+			}
+			manifests[j].Resources = resources
+		}
+		sorted[i].KubernetesManifests = manifests
 	}
 	sort.Slice(sorted, func(i, j int) bool {
 		return providerIDLess(sorted[i].ProviderID, sorted[j].ProviderID)
