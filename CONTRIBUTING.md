@@ -68,14 +68,21 @@ it for larger or higher-risk PRs, not routine ones.
 
 **Verify the comments actually landed** before relying on them —
 `--comment` doesn't always result in anything actually posted, despite
-the review reporting findings (this has happened on this repo):
+the review reporting findings (this has happened on this repo). Check
+a **before/after count**, not just whether the count is non-zero — a
+PR can already have prior comments (an earlier review attempt, human
+discussion), so a bare non-zero count doesn't prove *this* run posted
+anything:
 ```sh
-gh api repos/ketilaa/stack-atlas/pulls/<PR#>/comments --jq 'length'
-gh api repos/ketilaa/stack-atlas/issues/<PR#>/comments --jq 'length'
+before=$(gh api repos/ketilaa/stack-atlas/pulls/<PR#>/comments --jq 'length')
+# ...run /code-review <PR#> --comment...
+after=$(gh api repos/ketilaa/stack-atlas/pulls/<PR#>/comments --jq 'length')
+# also check issues/<PR#>/comments for issue-level comments
 ```
-If neither has what you expect, post a manual summary comment covering
-what was found and how each item was addressed, rather than treating
-the review step as done just because it ran.
+If `after` isn't greater than `before` (on either endpoint) despite
+findings being reported, post a manual summary comment covering what
+was found and how each item was addressed, rather than treating the
+review step as done just because it ran.
 
 *Possible future improvement, deliberately deferred until after the
 core tool ships:* a Claude Code hook (e.g. on `SubagentStop`) could
