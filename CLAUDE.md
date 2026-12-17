@@ -71,6 +71,9 @@ test rather than leaving it unchecked.
 - Every package boundary change should still make sense against the
   "Module layout" section above — update it if the boundary itself
   changes, not just when files move.
+- After running `/code-review <PR#> --comment`, verify it actually
+  posted something before telling anyone review feedback landed — see
+  CONTRIBUTING.md's "Agentic review" section for why and how.
 
 ## What a review (human or agentic) should weigh heavily
 
