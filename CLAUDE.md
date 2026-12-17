@@ -52,10 +52,9 @@ test rather than leaving it unchecked.
 
 - All changes land via a PR against `main` — direct pushes to `main`
   are blocked by branch protection (required status check: the `test`
-  CI job; 1 required approval, structurally unsatisfiable by a solo
-  maintainer and currently only satisfied via admin bypass — see
-  CONTRIBUTING.md; don't "fix" this unilaterally, it's a human
-  decision).
+  CI job). No required-approval count is configured yet, deliberately
+  — see CONTRIBUTING.md for why, and for the command to add one back
+  once there's a second maintainer.
 - TDD: new behavior gets a failing test first. `go test -count=1 ./...`
   must be green, `go vet ./...` clean, and `gofmt -l .` empty before a
   PR is considered ready. Use `-count=1`, not plain `go test` — this

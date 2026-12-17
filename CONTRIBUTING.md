@@ -15,19 +15,21 @@ getting a change into `main` — it will grow as the project does.
 - Merging to `main` additionally builds and publishes linux/darwin
   binaries to the rolling `latest` GitHub Release — this only happens
   on `main`, never on a PR branch.
-- Branch protection currently requires 1 approving review — but GitHub
-  never lets a PR author approve their own PR, and this repo has a
-  solo maintainer, so that requirement is structurally unsatisfiable
-  except via the repo admin's bypass of branch protection
-  (`enforce_admins: false`). That's a known, intentional-for-now
-  tension, not a resolved one: it means every merge today goes through
-  an admin bypass rather than a real recorded approval. **Fixing it
-  properly needs a human decision** (e.g. drop the required-approval
-  count until there's a second maintainer, vs. add one now and accept
-  the bypass) — this isn't something to change unilaterally, since it
-  touches the repo's actual oversight controls. Until that decision is
-  made, treat the human review step below as the real gate in
-  practice, not the branch-protection count.
+- Branch protection does **not** currently require an approving
+  review: GitHub never lets a PR author approve their own PR, and with
+  a solo maintainer that requirement would be structurally
+  unsatisfiable except via an admin bypass — a bypassed-every-time
+  rule is worse than no rule, so it was deliberately left off rather
+  than quietly worked around. The human-review step below is still a
+  real, manual gate; it's just not enforced by a branch-protection
+  review count. **Once a second maintainer joins, add a required
+  approval count back**:
+  ```sh
+  gh api -X PATCH repos/ketilaa/stack-atlas/branches/main/protection/required_pull_request_reviews \
+    -f required_approving_review_count=1
+  ```
+  since at that point the requirement stops being structurally
+  unsatisfiable.
 
 ## Before opening a PR
 
