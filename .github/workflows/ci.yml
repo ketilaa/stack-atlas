@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  # Lets release.yml call this workflow's `test` job directly on push to
+  # main, instead of duplicating its steps - one definition, reused.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        # -count=1 disables the test result cache: internal/archtest
+        # shells out to `go list` to check the import graph, which Go's
+        # cache can't always see as a dependency, so a real violation
+        # could otherwise be masked by a stale cached pass.
+        run: go test -count=1 ./...
+      - name: Lint install script
+        run: shellcheck install.sh
