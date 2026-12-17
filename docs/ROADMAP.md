@@ -53,17 +53,24 @@ change as earlier increments reveal better next steps.
    Templates under `openshift/`) — real inventory data showed these
    alongside plain Kubernetes manifests on the same instance.
 6. **Helm, Kustomize, and ArgoCD support.** Extend (5) to templated/
-   overlay deployment configuration and GitOps Application manifests
-   (`argocd/`) — also observed directly in real repositories, not
-   hypothesized.
+   overlay deployment configuration (Helm, Kustomize), plus parsing
+   ArgoCD `Application` manifests (`argocd/`) as GitOps orchestration
+   objects in their own right — each one references a Helm chart or
+   Kustomize overlay rather than being one itself, so it needs its own
+   handling, not just lumping it in as another overlay format. Both
+   observed directly in real repositories, not hypothesized.
 7. **CI/CD configuration analysis.** Parse `.gitlab-ci.yml` (and later
    other CI systems) for pipeline structure.
 8. **Dependency extraction.** Extract declared dependencies from the
-   build systems identified in (3). Expect some dependency evidence
-   (e.g. a database technology inferred from a directory name like
-   `postgres/` or `mysql/`) to be heuristic rather than authoritative —
-   keep that distinction explicit in whatever schema field holds it,
-   consistent with the facts/unknowns/failures principle.
+   build systems identified in (3) (e.g. parsing `go.mod`,
+   `package.json`, `pom.xml` contents, not just detecting their
+   presence). A related but distinct, weaker signal also worth
+   capturing somewhere in this area: inferring a database technology
+   from a directory name alone (e.g. `postgres/`, `mysql/`) is
+   structure-based inference, not build-system dependency extraction —
+   keep it heuristic and explicitly labeled as such, not folded into
+   this increment's authoritative dependency list, consistent with the
+   facts/unknowns/failures principle.
 9. **Integration and relationship discovery.** Infer relationships
    between repositories/applications from evidence gathered so far.
 10. **Security and maintainability indicators.** Derive indicators (e.g.
