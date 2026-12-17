@@ -27,6 +27,8 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test ./...
+      - name: Lint install script
+        run: shellcheck install.sh
 
   build:
     needs: test

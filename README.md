@@ -51,7 +51,20 @@ GitLab. See `docs/ROADMAP.md`.
 
 ## Installation
 
-### Prebuilt binary
+### Install script
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ketilaa/stack-atlas/main/install.sh | sh
+```
+
+This detects your OS/architecture (linux or darwin, amd64 or arm64),
+downloads the matching binary from the `latest` release, verifies it
+against the published `checksums.txt`, and installs it to
+`/usr/local/bin` (or `~/.local/bin` if that isn't writable — add it to
+your `PATH` if so). As with any installer fetched over the network, you
+can inspect [`install.sh`](install.sh) before piping it into a shell.
+
+### Prebuilt binary (manual)
 
 Every push to `main` that passes CI publishes `linux`/`darwin` (amd64 and
 arm64) binaries to the repository's **`latest` pre-release** on the
