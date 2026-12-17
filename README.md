@@ -33,15 +33,21 @@ reproducible, and traceable to source.
 - Collects a minimal metadata set per repository: provider ID, name,
   full path/namespace, default branch, web URL, archived status, and last
   activity timestamp.
+- Discovers each repository's top-level structure (file/directory/
+  submodule names, not recursive, no content read) without cloning —
+  evidence later increments (language detection, etc.) can build on
+  instead of re-fetching it themselves.
 - Writes a versioned, structured JSON inventory (see `docs/SCHEMA.md`).
 - Reports collection failures (authentication, network, API errors)
   clearly, without ever logging, printing, or writing the access token.
+  A single repository's structure-fetch failure is recorded on that
+  repository only and never fails the whole run.
 
-**Not yet implemented:** cloning or reading repository contents, language
-or framework detection, Docker/Kubernetes/Helm analysis, CI/CD parsing,
-dependency extraction, cross-repository relationships, security
-indicators, AI-assisted analysis, and any Git provider other than
-GitLab. See `docs/ROADMAP.md`.
+**Not yet implemented:** cloning or reading repository file *contents*,
+recursive/deep structure discovery, language or framework detection,
+Docker/Kubernetes/Helm analysis, CI/CD parsing, dependency extraction,
+cross-repository relationships, security indicators, AI-assisted
+analysis, and any Git provider other than GitLab. See `docs/ROADMAP.md`.
 
 ## Prerequisites
 
@@ -164,7 +170,11 @@ inventory file is written in that case).
       "default_branch": "main",
       "web_url": "https://gitlab.example.com/platform/payments-service",
       "archived": false,
-      "last_activity_at": "2026-05-28T14:12:03Z"
+      "last_activity_at": "2026-05-28T14:12:03Z",
+      "top_level_entries": [
+        { "name": "cmd", "path": "cmd", "type": "directory" },
+        { "name": "go.mod", "path": "go.mod", "type": "file" }
+      ]
     }
   ]
 }
@@ -188,7 +198,10 @@ not require access to a real GitLab instance.
 - No configuration file — environment variables and flags only.
 - No retry/backoff for transient errors or GitLab rate limiting (HTTP
   429 is currently surfaced as a plain collection failure).
-- No repository content access (cloning, file reads) — metadata only.
+- No repository file *content* access (cloning, reading file bytes) —
+  only top-level structure (names/paths/types) is discovered.
+- Structure discovery is top-level only, not recursive — a file nested
+  in a subfolder isn't seen yet.
 - No scanning of build systems, containers, Kubernetes manifests,
   CI/CD, dependencies, or security indicators yet.
 - Only one Git provider's worth of behavior exists today, so the

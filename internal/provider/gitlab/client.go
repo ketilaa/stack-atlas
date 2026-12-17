@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -25,7 +26,7 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
-	return fmt.Sprintf("gitlab API request failed with status %d", e.StatusCode)
+	return fmt.Sprintf("API request failed with status %d", e.StatusCode)
 }
 
 const defaultPerPage = 100
@@ -67,16 +68,56 @@ func NewClient(baseURL, token string, allProjects bool) *Client {
 	}
 }
 
-// ListProjects returns the projects visible to the authenticated identity
-// (GET /api/v4/projects), scoped to membership unless the Client was
-// constructed with allProjects=true, transparently following pagination
-// via the X-Next-Page response header.
-//
-// If a page fails, the projects already gathered from prior pages are
-// still returned alongside the error, so a partial failure does not
-// discard evidence that was already successfully collected.
-func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
-	var all []Project
+// buildURL joins a path on the GitLab base URL with an encoded query
+// string, escaping values (branch names, paths, etc.) correctly rather
+// than relying on manual string concatenation.
+func (c *Client) buildURL(path string, query url.Values) string {
+	u := c.baseURL + path
+	if len(query) > 0 {
+		u += "?" + query.Encode()
+	}
+	return u
+}
+
+// doGet issues an authenticated GET request and decodes a JSON response
+// into dst, returning the X-Next-Page header for pagination. Shared by
+// every paginated GitLab list endpoint this client calls.
+func (c *Client) doGet(ctx context.Context, endpoint string, dst any) (nextPage string, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", fmt.Errorf("gitlab: building request: %w", err)
+	}
+	req.Header.Set("PRIVATE-TOKEN", c.token)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("gitlab: request to %s failed: %w", c.baseURL, redactError(err, c.token))
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", ErrAuthentication
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", &APIError{StatusCode: resp.StatusCode}
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+		return "", fmt.Errorf("gitlab: decoding response: %w", err)
+	}
+
+	return resp.Header.Get("X-Next-Page"), nil
+}
+
+// paginate repeatedly calls fetchPage, following GitLab's X-Next-Page
+// response header, accumulating every page's items. If a page fails,
+// whatever was gathered from prior pages is still returned alongside the
+// error, so a partial failure doesn't discard already-collected evidence.
+// It aborts with an error instead of looping forever if the next page
+// ever fails to advance (e.g. a misbehaving proxy).
+func paginate[T any](ctx context.Context, fetchPage func(ctx context.Context, page int) ([]T, string, error)) ([]T, error) {
+	var all []T
 	page := 1
 	visited := map[int]bool{}
 
@@ -86,11 +127,11 @@ func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
 		}
 		visited[page] = true
 
-		projects, nextPage, err := c.listProjectsPage(ctx, page)
+		items, nextPage, err := fetchPage(ctx, page)
 		if err != nil {
 			return all, err
 		}
-		all = append(all, projects...)
+		all = append(all, items...)
 
 		if nextPage == "" {
 			break
@@ -103,40 +144,6 @@ func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
 	}
 
 	return all, nil
-}
-
-func (c *Client) listProjectsPage(ctx context.Context, page int) ([]Project, string, error) {
-	url := fmt.Sprintf("%s/api/v4/projects?per_page=%d&page=%d", c.baseURL, defaultPerPage, page)
-	if !c.allProjects {
-		url += "&membership=true"
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, "", fmt.Errorf("gitlab: building request: %w", err)
-	}
-	req.Header.Set("PRIVATE-TOKEN", c.token)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("gitlab: request to %s failed: %w", c.baseURL, redactError(err, c.token))
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, "", ErrAuthentication
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", &APIError{StatusCode: resp.StatusCode}
-	}
-
-	var projects []Project
-	if err := json.NewDecoder(resp.Body).Decode(&projects); err != nil {
-		return nil, "", fmt.Errorf("gitlab: decoding response: %w", err)
-	}
-
-	return projects, resp.Header.Get("X-Next-Page"), nil
 }
 
 // redactError strips any accidental occurrence of the token from a

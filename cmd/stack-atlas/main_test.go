@@ -43,6 +43,10 @@ func TestRun_SuccessfulDiscoveryWritesInventory(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			w.Write([]byte(`[{"id":"a","name":"README.md","type":"blob","path":"README.md"}]`))
+			return
+		}
 		w.Write([]byte(`[{"id":1,"name":"demo","path_with_namespace":"group/demo","default_branch":"main","web_url":"https://example.invalid/group/demo","archived":false,"last_activity_at":"2026-01-01T00:00:00Z"}]`))
 	}))
 	defer server.Close()
@@ -70,6 +74,35 @@ func TestRun_SuccessfulDiscoveryWritesInventory(t *testing.T) {
 	}
 	if len(doc.Repositories) != 1 || doc.Repositories[0].Name != "demo" {
 		t.Errorf("Repositories = %+v, want a single 'demo' repository", doc.Repositories)
+	}
+	if len(doc.Repositories[0].TopLevelEntries) != 1 || doc.Repositories[0].TopLevelEntries[0].Name != "README.md" {
+		t.Errorf("TopLevelEntries = %+v, want a single README.md entry", doc.Repositories[0].TopLevelEntries)
+	}
+}
+
+func TestRun_SummaryMentionsStructureErrorCount(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`[{"id":1,"name":"demo","path_with_namespace":"group/demo","default_branch":"main"}]`))
+	}))
+	defer server.Close()
+
+	t.Setenv("STACK_ATLAS_GITLAB_URL", server.URL)
+	t.Setenv("STACK_ATLAS_GITLAB_TOKEN", "test-token")
+
+	outPath := filepath.Join(t.TempDir(), "inventory.json")
+	var buf bytes.Buffer
+	code := run([]string{"-o", outPath}, &buf)
+	if code != 0 {
+		t.Fatalf("run() = %d, want 0 (a per-repo structure error must not fail the run; stderr: %s)", code, buf.String())
+	}
+	if !strings.Contains(buf.String(), "1 with structure errors") {
+		t.Errorf("stderr = %q, want it to mention the structure-error count", buf.String())
 	}
 }
 

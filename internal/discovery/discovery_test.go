@@ -55,6 +55,160 @@ func TestRun_SuccessfulDiscovery(t *testing.T) {
 	}
 }
 
+func TestRun_PopulatesTopLevelEntriesFromStructure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			if got := r.URL.Query().Get("ref"); got != "main" {
+				t.Errorf("tree request ref = %q, want main", got)
+			}
+			w.Write([]byte(`[{"id":"a","name":"cmd","type":"tree","path":"cmd","mode":"040000"},{"id":"b","name":"go.mod","type":"blob","path":"go.mod","mode":"100644"}]`))
+		default:
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	if doc.Status != inventory.StatusSuccess {
+		t.Fatalf("Status = %q, want success (errors: %v)", doc.Status, doc.Errors)
+	}
+	if len(doc.Repositories) != 1 {
+		t.Fatalf("got %d repositories, want 1", len(doc.Repositories))
+	}
+
+	entries := doc.Repositories[0].TopLevelEntries
+	if len(entries) != 2 {
+		t.Fatalf("got %d top-level entries, want 2", len(entries))
+	}
+	if entries[0].Name != "cmd" || entries[0].Type != "directory" || entries[0].Path != "cmd" {
+		t.Errorf("unexpected entries[0]: %+v", entries[0])
+	}
+	if entries[1].Name != "go.mod" || entries[1].Type != "file" || entries[1].Path != "go.mod" {
+		t.Errorf("unexpected entries[1]: %+v", entries[1])
+	}
+	if doc.Repositories[0].StructureError != "" {
+		t.Errorf("StructureError = %q, want empty", doc.Repositories[0].StructureError)
+	}
+}
+
+func TestRun_EmptyRepositorySkipsStructureFetchWithoutError(t *testing.T) {
+	treeRequested := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			treeRequested = true
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "empty-repo", PathWithNamespace: "team/empty-repo", DefaultBranch: ""},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	if doc.Status != inventory.StatusSuccess {
+		t.Fatalf("Status = %q, want success (errors: %v)", doc.Status, doc.Errors)
+	}
+	if treeRequested {
+		t.Error("tree endpoint was called for a repository with no default branch; it should be skipped as a known-empty repo")
+	}
+	repo := doc.Repositories[0]
+	if len(repo.TopLevelEntries) != 0 {
+		t.Errorf("TopLevelEntries = %+v, want empty", repo.TopLevelEntries)
+	}
+	if repo.StructureError != "" {
+		t.Errorf("StructureError = %q, want empty (an empty repo is a fact, not a failure)", repo.StructureError)
+	}
+}
+
+func TestRun_StructureFetchFailureRecordedPerRepoWithoutFailingRun(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	if doc.Status != inventory.StatusSuccess {
+		t.Fatalf("Status = %q, want success - a single repo's structure failure must not fail the whole run", doc.Status)
+	}
+	if len(doc.Errors) != 0 {
+		t.Errorf("Document.Errors = %v, want empty - structure errors are per-repository", doc.Errors)
+	}
+	repo := doc.Repositories[0]
+	if repo.StructureError == "" {
+		t.Error("StructureError is empty, want a recorded failure")
+	}
+	if len(repo.TopLevelEntries) != 0 {
+		t.Errorf("TopLevelEntries = %+v, want empty on failure", repo.TopLevelEntries)
+	}
+}
+
+func TestRun_MixedStructureResultsAcrossRepositories(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			if strings.Contains(r.URL.Path, "/projects/1/") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"README.md","type":"blob","path":"README.md"}]`))
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "good", PathWithNamespace: "team/good", DefaultBranch: "main"},
+				{ID: 2, Name: "bad", PathWithNamespace: "team/bad", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	if doc.Status != inventory.StatusSuccess {
+		t.Fatalf("Status = %q, want success", doc.Status)
+	}
+	if len(doc.Repositories) != 2 {
+		t.Fatalf("got %d repositories, want 2", len(doc.Repositories))
+	}
+
+	byName := map[string]inventory.Repository{}
+	for _, r := range doc.Repositories {
+		byName[r.Name] = r
+	}
+
+	if len(byName["good"].TopLevelEntries) != 1 || byName["good"].StructureError != "" {
+		t.Errorf("good repo = %+v, want 1 entry and no error", byName["good"])
+	}
+	if byName["bad"].StructureError == "" {
+		t.Errorf("bad repo = %+v, want a recorded structure error", byName["bad"])
+	}
+}
+
 func TestRun_EmptyRepositoryList(t *testing.T) {
 	server := newGitLabStub(t, nil)
 	defer server.Close()
@@ -151,11 +305,19 @@ type gitlabProjectJSON struct {
 	LastActivityAt    string
 }
 
+// newGitLabStub serves the projects list from projects, and an empty
+// repository tree for any project's structure request - sufficient for
+// tests that don't care about structure content, without decoding
+// garbage into TopLevelEntries.
 func newGitLabStub(t *testing.T, projects []gitlabProjectJSON) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			w.Write([]byte("[]"))
+			return
+		}
 		w.Write([]byte(buildProjectsJSON(projects)))
 	}))
 }

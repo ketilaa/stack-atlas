@@ -117,9 +117,89 @@ func TestDocument_JSONFieldNames(t *testing.T) {
 	if err := json.Unmarshal(raw["repositories"], &repos); err != nil {
 		t.Fatalf("Unmarshal(repositories) returned error: %v", err)
 	}
-	for _, field := range []string{"provider", "provider_id", "name", "path_with_namespace", "default_branch", "web_url", "archived", "last_activity_at"} {
+	for _, field := range []string{"provider", "provider_id", "name", "path_with_namespace", "default_branch", "web_url", "archived", "last_activity_at", "top_level_entries"} {
 		if _, ok := repos[0][field]; !ok {
 			t.Errorf("expected repository field %q in JSON output", field)
+		}
+	}
+}
+
+func TestDocument_NilTopLevelEntriesMarshalAsEmptyArray(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{Provider: "gitlab", ProviderID: "1", Name: "example"},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []map[string]json.RawMessage `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+	if string(raw.Repositories[0]["top_level_entries"]) != "[]" {
+		t.Errorf(`top_level_entries = %s, want []`, raw.Repositories[0]["top_level_entries"])
+	}
+}
+
+func TestDocument_StructureErrorOmittedWhenEmpty(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{Provider: "gitlab", ProviderID: "1", Name: "ok", StructureError: ""},
+		{Provider: "gitlab", ProviderID: "2", Name: "broken", StructureError: "gitlab API request failed with status 404"},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []map[string]json.RawMessage `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+	if _, ok := raw.Repositories[0]["structure_error"]; ok {
+		t.Errorf("structure_error present for a repository with no error: %s", raw.Repositories[0]["structure_error"])
+	}
+	if string(raw.Repositories[1]["structure_error"]) != `"gitlab API request failed with status 404"` {
+		t.Errorf("structure_error = %s, want the error message quoted", raw.Repositories[1]["structure_error"])
+	}
+}
+
+func TestEntry_JSONFieldNames(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{
+			Provider:   "gitlab",
+			ProviderID: "1",
+			Name:       "example",
+			TopLevelEntries: []inventory.Entry{
+				{Name: "cmd", Path: "cmd", Type: "directory"},
+			},
+		},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []struct {
+			TopLevelEntries []map[string]json.RawMessage `json:"top_level_entries"`
+		} `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+
+	entry := raw.Repositories[0].TopLevelEntries[0]
+	for _, field := range []string{"name", "path", "type"} {
+		if _, ok := entry[field]; !ok {
+			t.Errorf("expected entry field %q in JSON output", field)
 		}
 	}
 }

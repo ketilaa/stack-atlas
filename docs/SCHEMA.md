@@ -23,7 +23,34 @@ incompatible changes can be detected by consumers.
       "default_branch": "main",
       "web_url": "https://gitlab.example.com/platform/payments-service",
       "archived": false,
-      "last_activity_at": "2026-05-28T14:12:03Z"
+      "last_activity_at": "2026-05-28T14:12:03Z",
+      "top_level_entries": [
+        { "name": "cmd", "path": "cmd", "type": "directory" },
+        { "name": "go.mod", "path": "go.mod", "type": "file" }
+      ]
+    },
+    {
+      "provider": "gitlab",
+      "provider_id": "43",
+      "name": "legacy-import-job",
+      "path_with_namespace": "platform/legacy-import-job",
+      "default_branch": "",
+      "web_url": "https://gitlab.example.com/platform/legacy-import-job",
+      "archived": false,
+      "last_activity_at": "2024-02-01T00:00:00Z",
+      "top_level_entries": []
+    },
+    {
+      "provider": "gitlab",
+      "provider_id": "44",
+      "name": "flaky-mirror",
+      "path_with_namespace": "platform/flaky-mirror",
+      "default_branch": "main",
+      "web_url": "https://gitlab.example.com/platform/flaky-mirror",
+      "archived": false,
+      "last_activity_at": "2026-04-01T00:00:00Z",
+      "top_level_entries": [],
+      "structure_error": "gitlab: API request failed with status 404"
     }
   ]
 }
@@ -53,6 +80,31 @@ incompatible changes can be detected by consumers.
 | `web_url`             | string  | Browsable URL for the repository.                                          |
 | `archived`            | bool    | Whether the repository is archived.                                        |
 | `last_activity_at`    | string  | Provider-reported last activity timestamp.                                 |
+| `top_level_entries`   | array   | Entries at the repository root (not recursive). Always present — an empty array for a genuinely empty repository (see below) as well as when `structure_error` is set. |
+| `structure_error`     | string  | Present only if fetching this repository's structure failed. Omitted entirely on success — including for a genuinely empty repository, which is a fact, not a failure. |
+
+### Top-level entry fields
+
+| Field  | Type   | Description                                                      |
+|--------|--------|-------------------------------------------------------------------|
+| `name` | string | Entry's file or directory name.                                   |
+| `path` | string | Entry's path (equal to `name` for a top-level entry).             |
+| `type` | string | `"file"`, `"directory"`, or `"submodule"`. An unrecognized provider type is passed through verbatim rather than dropped. |
+
+### Empty repositories
+
+A repository with no commits yet has no default branch. Stack Atlas
+treats that as a fact about the repository, not a collection failure: it
+reports `top_level_entries: []` without ever calling the provider's
+structure API, and `structure_error` is omitted. This is distinct from a
+structure **fetch failure** (e.g. a transient API error) on a repository
+that does have commits — that case still reports `top_level_entries: []`,
+but with `structure_error` set.
+
+A single repository's structure-fetch failure never changes the
+Document-level `status` — the rest of an otherwise-successful run is
+still useful evidence, so a single flaky/broken repository doesn't
+invalidate everything else that was collected.
 
 ## Determinism
 
@@ -73,9 +125,13 @@ result rather than always being empty.
 
 ## Evolution
 
-This schema deliberately only models what increment 1 collects: repository
-identity and basic metadata. It is expected to grow additive fields (e.g.
+This schema deliberately only models what's been collected so far:
+repository identity/metadata (increment 1) and top-level repository
+structure (increment 2). It is expected to grow additive fields (e.g.
 language detection, CI configuration, dependency facts) in later
 increments without requiring a schema version bump, as long as existing
 fields keep their meaning. A breaking change (renaming or removing a
 field, changing its type or semantics) will bump `schema_version`.
+`top_level_entries` is itself an example of this: increment 3 (language/
+build-system detection) is expected to read it as evidence rather than
+re-fetching repository structure on its own.

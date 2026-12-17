@@ -13,3 +13,16 @@ type Project struct {
 	Archived          bool   `json:"archived"`
 	LastActivityAt    string `json:"last_activity_at"`
 }
+
+// TreeEntry is a single entry from the GitLab Repository Tree API
+// (GET /api/v4/projects/:id/repository/tree). Type is "blob" (file),
+// "tree" (directory), or "commit" (a submodule reference).
+//
+// See: https://docs.gitlab.com/ee/api/repositories.html#list-repository-tree
+type TreeEntry struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+	Path string `json:"path"`
+	Mode string `json:"mode"`
+}
