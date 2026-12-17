@@ -50,27 +50,35 @@ func run(args []string, stderr io.Writer) int {
 	}
 
 	if doc.Status != inventory.StatusSuccess {
-		fmt.Fprintf(stderr, "stack-atlas: collection failed: %v%s\n", doc.Errors, structureErrorSummary(doc.Repositories))
+		fmt.Fprintf(stderr, "stack-atlas: collection failed: %v%s\n", doc.Errors, errorSummaries(doc.Repositories))
 		return 1
 	}
 
-	fmt.Fprintf(stderr, "stack-atlas: discovered %d repositories%s, written to %s\n", len(doc.Repositories), structureErrorSummary(doc.Repositories), cfg.OutputPath)
+	fmt.Fprintf(stderr, "stack-atlas: discovered %d repositories%s, written to %s\n", len(doc.Repositories), errorSummaries(doc.Repositories), cfg.OutputPath)
 	return 0
 }
 
-// structureErrorSummary returns a parenthetical like " (2 with structure
-// errors)" when any repository's structure fetch failed, or "" otherwise.
-func structureErrorSummary(repos []inventory.Repository) string {
+// errorSummaries returns a parenthetical like " (2 with structure errors)
+// (1 with ecosystem detection errors)" covering whichever per-repository
+// error counts are non-zero, or "" if none are.
+func errorSummaries(repos []inventory.Repository) string {
+	return errorCountSummary(repos, "structure errors", func(r inventory.Repository) bool { return r.StructureError != "" }) +
+		errorCountSummary(repos, "ecosystem detection errors", func(r inventory.Repository) bool { return r.EcosystemDetectionError != "" })
+}
+
+// errorCountSummary returns a parenthetical like " (2 with <label>)" when
+// hasError reports true for any repository, or "" otherwise.
+func errorCountSummary(repos []inventory.Repository, label string, hasError func(inventory.Repository) bool) string {
 	n := 0
 	for _, r := range repos {
-		if r.StructureError != "" {
+		if hasError(r) {
 			n++
 		}
 	}
 	if n == 0 {
 		return ""
 	}
-	return fmt.Sprintf(" (%d with structure errors)", n)
+	return fmt.Sprintf(" (%d with %s)", n, label)
 }
 
 func writeDocument(path string, doc inventory.Document) error {

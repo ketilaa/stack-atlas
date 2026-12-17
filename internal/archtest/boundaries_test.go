@@ -20,6 +20,7 @@ import (
 	// CI `test` job) - without it, this test can report a stale pass
 	// after a real violation is introduced elsewhere.
 	_ "github.com/ketilaa/stack-atlas/internal/config"
+	_ "github.com/ketilaa/stack-atlas/internal/detect"
 	_ "github.com/ketilaa/stack-atlas/internal/discovery"
 	_ "github.com/ketilaa/stack-atlas/internal/inventory"
 	_ "github.com/ketilaa/stack-atlas/internal/provider/gitlab"
@@ -96,6 +97,13 @@ func TestModuleBoundaries(t *testing.T) {
 		}
 		if hits := forbidden(p.Imports, inventoryPkg); len(hits) > 0 {
 			t.Errorf("%s must not import the inventory schema directly, but imports: %v", path, hits)
+		}
+	}
+
+	detectPkg := modulePath + "/internal/detect"
+	if p, ok := pkgs[detectPkg]; ok {
+		if hits := forbidden(p.Imports, providerPrefix); len(hits) > 0 {
+			t.Errorf("%s must stay pure (no provider I/O), but imports: %v", detectPkg, hits)
 		}
 	}
 }
