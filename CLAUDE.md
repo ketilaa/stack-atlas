@@ -4,7 +4,7 @@ This file is for any Claude Code session (interactive or an agentic
 review) working in stack-atlas. It captures conventions that aren't
 obvious from reading any single file.
 
-## Engineering principles (from the original project spec)
+## Engineering principles
 
 1. Small, independently verifiable vertical slices.
 2. Test-driven development: write a failing test first, then the
@@ -43,17 +43,25 @@ obvious from reading any single file.
 If a change seems to require crossing one of these boundaries the
 wrong way (e.g. `internal/inventory` needing to know about GitLab),
 that's a signal to stop and reconsider the design rather than push
-through it.
+through it. `internal/archtest` enforces these rules automatically
+(via the real import graph, not just this prose) — if you add a new
+internal package, decide where it sits in this layout and extend that
+test rather than leaving it unchecked.
 
 ## Workflow
 
 - All changes land via a PR against `main` — direct pushes to `main`
-  are blocked by branch protection (one required status check: the
-  `test` CI job; one required approval, which the PR author can't give
-  themselves).
-- TDD: new behavior gets a failing test first. `go test ./...` must be
-  green, `go vet ./...` clean, and `gofmt -l .` empty before a PR is
-  considered ready.
+  are blocked by branch protection (required status check: the `test`
+  CI job; 1 required approval, structurally unsatisfiable by a solo
+  maintainer and currently only satisfied via admin bypass — see
+  CONTRIBUTING.md; don't "fix" this unilaterally, it's a human
+  decision).
+- TDD: new behavior gets a failing test first. `go test -count=1 ./...`
+  must be green, `go vet ./...` clean, and `gofmt -l .` empty before a
+  PR is considered ready. Use `-count=1`, not plain `go test` — this
+  repo has at least one test (`internal/archtest`) whose correctness
+  depends on files it doesn't statically import, which Go's test cache
+  can silently get wrong otherwise.
 - Every package boundary change should still make sense against the
   "Module layout" section above — update it if the boundary itself
   changes, not just when files move.
