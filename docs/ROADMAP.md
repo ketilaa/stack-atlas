@@ -25,34 +25,65 @@ change as earlier increments reveal better next steps.
 
    Known, deliberately deferred gap: some real repositories keep
    classification-relevant files in subfolders rather than at the
-   root. This increment doesn't look there — extending structure
-   discovery (e.g. bounded recursion) is a candidate revision once that
-   pattern is confirmed to matter for later increments, not something
-   to pre-build speculatively now.
+   root. This increment doesn't look there.
+
+   **Update:** a first real-world inventory run (64 repositories)
+   confirmed this gap actually matters — several repositories exposed
+   no build-system evidence at the root, only directories that may
+   hold it. Rather than retroactively widening this increment's scope
+   with generic recursion, increment 3 below takes on a bounded,
+   targeted lookup of its own.
 
 ## Hypothesized next increments
 
 3. **Build systems, languages and frameworks detection.** Identify
    language/build-tool signals (e.g. `go.mod`, `package.json`,
-   `pom.xml`) from the structure discovered in (2).
+   `pom.xml`) from the structure discovered in (2). Includes its own
+   bounded, targeted descent into subdirectories that look like
+   component roots when root-level evidence is absent — scoped to what
+   detection actually needs, rather than first building a generic
+   "deep structure discovery" increment on top of (2). Confirmed real
+   case: at least two directory levels deep, not just one — the
+   lookup depth needs to actually cover that, not just nominally
+   gesture at "deeper than root."
 4. **Dockerfile analysis.** Parse Dockerfiles for base images, exposed
    ports, and build stages.
 5. **Kubernetes manifest analysis.** Discover and parse plain Kubernetes
-   YAML manifests.
-6. **Helm and Kustomize support.** Extend (5) to templated/overlay
-   deployment configuration.
+   YAML manifests, plus OpenShift-specific resources (e.g. Routes,
+   Templates under `openshift/`) — real inventory data showed these
+   alongside plain Kubernetes manifests on the same instance.
+6. **Helm, Kustomize, and ArgoCD support.** Extend (5) to templated/
+   overlay deployment configuration and GitOps Application manifests
+   (`argocd/`) — also observed directly in real repositories, not
+   hypothesized.
 7. **CI/CD configuration analysis.** Parse `.gitlab-ci.yml` (and later
    other CI systems) for pipeline structure.
 8. **Dependency extraction.** Extract declared dependencies from the
-   build systems identified in (3).
+   build systems identified in (3). Expect some dependency evidence
+   (e.g. a database technology inferred from a directory name like
+   `postgres/` or `mysql/`) to be heuristic rather than authoritative —
+   keep that distinction explicit in whatever schema field holds it,
+   consistent with the facts/unknowns/failures principle.
 9. **Integration and relationship discovery.** Infer relationships
    between repositories/applications from evidence gathered so far.
 10. **Security and maintainability indicators.** Derive indicators (e.g.
     staleness, missing CI, absence of tests) from existing facts —
     deliberately last among the "facts" increments, since it is most
     useful once there is a broad evidence base to draw on.
+
+    Explicitly reconsidered after the same real-world inventory showed
+    a usable staleness/archival signal is already mostly computable
+    from increment 1 data alone (`last_activity_at` + `archived`) — the
+    decision was to keep this increment where it is rather than pull
+    it forward, on the reasoning that a derived indicator is more
+    useful combined with the richer evidence increments 3–9 add than
+    shipped early and thin.
 11. **Cross-repository and application-level inventory.** Aggregate
-    repository-level facts into an application/portfolio view.
+    repository-level facts into an application/portfolio view. Real
+    inventory data showed some repositories hosting multiple distinct
+    components (separate backend/frontend/database/API directories) —
+    this increment needs sub-repository granularity, not just one
+    "application" per repository.
 12. **Change detection and historical comparison.** Diff inventories
     over time.
 13. **AI-assisted interpretation of collected facts.** Use collected,
