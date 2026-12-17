@@ -64,9 +64,12 @@ type Document struct {
 	Repositories  []Repository `json:"repositories"`
 }
 
-// NewDocument assembles a Document, sorting repositories by provider ID so
-// that equivalent source data always produces byte-equivalent output
-// regardless of the order the provider API returned results in.
+// NewDocument assembles a Document, sorting repositories by provider ID,
+// and each repository's top-level entries by path, so that equivalent
+// source data always produces byte-equivalent output regardless of the
+// order a provider's API happened to return results in - GitLab's tree
+// API in particular documents no guaranteed stable order, so relying on
+// it would make snapshot diffs noisy even when nothing actually changed.
 //
 // A non-empty errs marks the document as StatusFailed; collected
 // repositories (if any were gathered before the failure) are still
@@ -78,6 +81,12 @@ func NewDocument(provider, instanceURL string, collectedAt time.Time, repos []Re
 		if sorted[i].TopLevelEntries == nil {
 			sorted[i].TopLevelEntries = []Entry{}
 		}
+		entries := make([]Entry, len(sorted[i].TopLevelEntries))
+		copy(entries, sorted[i].TopLevelEntries)
+		sort.Slice(entries, func(a, b int) bool {
+			return entries[a].Path < entries[b].Path
+		})
+		sorted[i].TopLevelEntries = entries
 	}
 	sort.Slice(sorted, func(i, j int) bool {
 		return providerIDLess(sorted[i].ProviderID, sorted[j].ProviderID)

@@ -110,8 +110,14 @@ invalidate everything else that was collected.
 
 `collected_at` will differ between runs by design — it records when
 collection happened, not a property of the source data. Given the same
-repositories and metadata on the provider side, every other field,
-including the order of `repositories`, is identical between runs.
+repositories and metadata on the provider side, every other field is
+identical between runs, including ordering: `repositories` is sorted by
+`provider_id`, and each repository's `top_level_entries` is sorted by
+`path` — neither relies on whatever order the provider's API happened to
+return results in (GitLab's tree API in particular documents no
+guaranteed stable order). This is what makes two inventory snapshots
+diffable: an unrelated reordering in the provider's response never shows
+up as a spurious change.
 
 ## Partial and failed collection
 

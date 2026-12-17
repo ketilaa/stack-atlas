@@ -55,6 +55,35 @@ func TestNewDocument_SortsRepositoriesForDeterminism(t *testing.T) {
 	}
 }
 
+func TestNewDocument_SortsTopLevelEntriesForDeterminism(t *testing.T) {
+	repos := []inventory.Repository{
+		{
+			Provider:   "gitlab",
+			ProviderID: "1",
+			Name:       "example",
+			TopLevelEntries: []inventory.Entry{
+				{Name: "go.mod", Path: "go.mod", Type: "file"},
+				{Name: "README.md", Path: "README.md", Type: "file"},
+				{Name: "cmd", Path: "cmd", Type: "directory"},
+			},
+		},
+	}
+
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), repos, nil)
+
+	got := make([]string, len(doc.Repositories[0].TopLevelEntries))
+	for i, e := range doc.Repositories[0].TopLevelEntries {
+		got[i] = e.Path
+	}
+	want := []string{"README.md", "cmd", "go.mod"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("TopLevelEntries order = %v, want %v (sorted by path)", got, want)
+			break
+		}
+	}
+}
+
 func TestNewDocument_WithErrorsReportsFailedStatus(t *testing.T) {
 	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), nil, []string{"gitlab: authentication failed"})
 
