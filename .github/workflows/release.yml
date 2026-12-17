@@ -1,9 +1,10 @@
 name: release
 
+# Push-to-main only, deliberately no pull_request trigger - see
+# CONTRIBUTING.md's "Branching and PRs" section for why this is split
+# from ci.yml.
 on:
   push:
-    branches: [main]
-  pull_request:
     branches: [main]
 
 # Minimal default; only the publish job (below) escalates to write.
@@ -12,36 +13,12 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version-file: go.mod
-      - name: Check formatting
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "The following files are not gofmt-formatted:"
-            echo "$unformatted"
-            exit 1
-          fi
-      - name: Vet
-        run: go vet ./...
-      - name: Test
-        # -count=1 disables the test result cache: internal/archtest
-        # shells out to `go list` to check the import graph, which Go's
-        # cache can't always see as a dependency, so a real violation
-        # could otherwise be masked by a stale cached pass.
-        run: go test -count=1 ./...
-      - name: Lint install script
-        run: shellcheck install.sh
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
 
-  # Only cross-compiles and publishes for pushes to main - a PR never
-  # needs binaries, and must never be able to touch the "latest" release.
   build:
     needs: test
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -83,7 +60,6 @@ jobs:
 
   publish:
     needs: build
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     # Serializes the "latest" release delete+recreate below: without this,
     # two pushes landing close together could race and corrupt it.

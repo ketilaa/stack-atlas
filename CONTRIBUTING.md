@@ -7,14 +7,18 @@ getting a change into `main` — it will grow as the project does.
 
 - `main` is protected: no direct pushes. Every change goes through a
   pull request from a branch (`<topic>`, e.g. `gitlab-rate-limiting`).
-- Opening a PR triggers CI (`gofmt -l`, `go vet ./...`,
-  `go test -count=1 ./...` — which, as part of compiling the packages
-  they run against, already fail on any build break — and
-  `shellcheck install.sh`) via the `test` job in
-  `.github/workflows/release.yml`. It must pass before merge.
-- Merging to `main` additionally builds and publishes linux/darwin
-  binaries to the rolling `latest` GitHub Release — this only happens
-  on `main`, never on a PR branch.
+- Opening a PR triggers `.github/workflows/ci.yml`'s `test` job
+  (`gofmt -l`, `go vet ./...`, `go test -count=1 ./...` — which, as
+  part of compiling the packages they run against, already fail on any
+  build break — and `shellcheck install.sh`). It must pass before
+  merge.
+- Pushing to `main` (i.e. merging a PR) triggers
+  `.github/workflows/release.yml` instead, which runs that same `test`
+  job (reused via `workflow_call`, not duplicated), then builds and
+  publishes linux/darwin binaries to the rolling `latest` GitHub
+  Release. `release.yml` has no `pull_request` trigger at all, so this
+  never runs on a PR branch — if you see a run on a PR, it'll be
+  `ci.yml`, never `release.yml`.
 - Branch protection does **not** currently require an approving
   review: GitHub never lets a PR author approve their own PR, and with
   a solo maintainer that requirement would be structurally
