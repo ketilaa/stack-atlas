@@ -66,6 +66,24 @@ credential handling, the GitLab client, the release workflow, or
 heavily" checklist. `ultra` runs a deeper multi-agent cloud review; use
 it for larger or higher-risk PRs, not routine ones.
 
+**Verify the comments actually landed** before relying on them —
+`--comment` doesn't always result in anything actually posted, despite
+the review reporting findings (this has happened on this repo):
+```sh
+gh api repos/ketilaa/stack-atlas/pulls/<PR#>/comments --jq 'length'
+gh api repos/ketilaa/stack-atlas/issues/<PR#>/comments --jq 'length'
+```
+If neither has what you expect, post a manual summary comment covering
+what was found and how each item was addressed, rather than treating
+the review step as done just because it ran.
+
+*Possible future improvement, deliberately deferred until after the
+core tool ships:* a Claude Code hook (e.g. on `SubagentStop`) could
+automate this verification, or even auto-post on the review's behalf,
+instead of relying on whoever's running the review to remember. Not
+worth the added tooling complexity yet for something that's happened
+once — revisit if it keeps happening.
+
 Address or explicitly respond to every posted finding (fix it, or
 explain why it's not applicable) before moving to human review.
 

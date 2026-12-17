@@ -64,6 +64,14 @@ test rather than leaving it unchecked.
 - Every package boundary change should still make sense against the
   "Module layout" section above — update it if the boundary itself
   changes, not just when files move.
+- After running `/code-review <PR#> --comment`, verify it actually
+  posted something — `gh api repos/ketilaa/stack-atlas/pulls/<PR#>/comments --jq 'length'`
+  (and `issues/<PR#>/comments` for issue-level) — before telling anyone
+  review feedback landed. It doesn't always post despite `--comment`
+  being passed and findings being reported; this has actually happened
+  on this repo. If it didn't post, post a manual summary comment
+  covering what was found and how each item was addressed instead of
+  silently treating the review as done.
 
 ## What a review (human or agentic) should weigh heavily
 
