@@ -1106,6 +1106,50 @@ func TestRun_ParsesKubernetesManifestInKubernetesDirectory(t *testing.T) {
 	}
 }
 
+func TestRun_KubernetesAnalysisErrorPrefersFetchErrorOverEarlierListingError(t *testing.T) {
+	// kubernetes/ lists fine but contributes no candidates (empty dir);
+	// openshift/ lists fine too and contributes one candidate whose
+	// content fetch then 404s. If an unrelated directory had instead
+	// failed to list (e.g. a transient 500), that listing failure must
+	// not end up masking this more relevant, more specific fetch error
+	// - the fetch failure is the one actually blocking "no manifests
+	// found" from being a confirmed fact here.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusNotFound)
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"},{"id":"b","name":"openshift","type":"tree","path":"openshift"}]`))
+			case "kubernetes":
+				w.WriteHeader(http.StatusInternalServerError)
+			case "openshift":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"c","name":"route.yaml","type":"blob","path":"openshift/route.yaml"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if !strings.Contains(repo.KubernetesAnalysisError, "404") {
+		t.Errorf("KubernetesAnalysisError = %q, want it to reference the 404 from openshift/route.yaml's fetch, not the earlier kubernetes/ listing's 500", repo.KubernetesAnalysisError)
+	}
+}
+
 func TestRun_NoKubernetesDirectoryReportsEmptyWithoutError(t *testing.T) {
 	server := newGitLabStub(t, []gitlabProjectJSON{
 		{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},

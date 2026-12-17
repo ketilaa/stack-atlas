@@ -294,13 +294,45 @@ func analyzeDockerfiles(
 		return []inventory.Dockerfile{}, "", false
 	}
 
-	var found []inventory.Dockerfile
-	var firstErr error
+	found, fetchErr, authFail := fetchAndParseCandidates(ctx, client, p, candidates, func(path string, content []byte) (inventory.Dockerfile, bool) {
+		stages, ports := detect.ParseDockerfile(content)
+		return inventory.Dockerfile{Path: path, Stages: stages, ExposedPorts: ports}, true
+	})
+	if authFail {
+		return found, describeError(fetchErr), true
+	}
+
+	if fetchErr != nil && len(found) == 0 {
+		return []inventory.Dockerfile{}, describeError(fetchErr), false
+	}
+	if found == nil {
+		found = []inventory.Dockerfile{}
+	}
+	return found, "", false
+}
+
+// fetchAndParseCandidates fetches each candidate file's raw content and
+// hands it to parse, which returns a result plus whether that result is
+// actual evidence worth keeping (a fetched file that doesn't parse into
+// anything meaningful, e.g. a YAML file with no recognizable
+// Kubernetes/OpenShift shape, isn't). A candidate whose fetch fails is
+// skipped, not fatal, so other candidates still get a chance - the
+// first such failure is returned for the caller to report only if
+// nothing at all succeeded, since partial evidence is still evidence.
+// An authentication failure stops immediately (systemic - same token,
+// every remaining call) and short-circuits the remaining candidates.
+func fetchAndParseCandidates[T any](
+	ctx context.Context,
+	client *gitlab.Client,
+	p gitlab.Project,
+	candidates []inventory.Entry,
+	parse func(path string, content []byte) (result T, evidence bool),
+) (found []T, firstErr error, authFailed bool) {
 	for _, c := range candidates {
 		content, err := client.GetRawFile(ctx, p.ID, p.DefaultBranch, c.Path)
 		if err != nil {
 			if errors.Is(err, gitlab.ErrAuthentication) {
-				return found, describeError(err), true
+				return found, err, true
 			}
 			if firstErr == nil {
 				firstErr = err
@@ -308,17 +340,11 @@ func analyzeDockerfiles(
 			continue
 		}
 
-		stages, ports := detect.ParseDockerfile(content)
-		found = append(found, inventory.Dockerfile{Path: c.Path, Stages: stages, ExposedPorts: ports})
+		if result, evidence := parse(c.Path, content); evidence {
+			found = append(found, result)
+		}
 	}
-
-	if firstErr != nil && len(found) == 0 {
-		return []inventory.Dockerfile{}, describeError(firstErr), false
-	}
-	if found == nil {
-		found = []inventory.Dockerfile{}
-	}
-	return found, "", false
+	return found, firstErr, false
 }
 
 // dockerfileCandidates returns the Dockerfile-named file entries in
@@ -387,10 +413,13 @@ var kubernetesDirectoryNames = map[string]bool{
 // nothing - that's not evidence, not a failure, and Helm/Kustomize
 // awareness is a separate, later roadmap item.
 //
-// A directory-listing or file-fetch failure is tracked the same way
-// analyzeDockerfiles tracks candidate failures: skipped so other
-// candidates still get a chance, and only surfaced as
-// KubernetesAnalysisError if nothing at all was found successfully.
+// A directory-listing or file-fetch failure is skipped rather than
+// fatal, so other candidates/directories still get a chance; it's only
+// surfaced as KubernetesAnalysisError if nothing at all was found
+// successfully, preferring a fetch failure over an earlier, less
+// relevant listing failure when both occurred (see
+// fetchAndParseCandidates for the shared candidate-fetching logic this
+// shares with analyzeDockerfiles).
 func analyzeKubernetesManifests(
 	ctx context.Context,
 	client *gitlab.Client,
@@ -419,15 +448,15 @@ func analyzeKubernetesManifests(
 	}
 
 	var candidates []inventory.Entry
-	var firstErr error
+	var listErr error
 	for _, dir := range dirs {
 		tree, err := client.ListTree(ctx, p.ID, p.DefaultBranch, dir.Path)
 		if err != nil {
 			if errors.Is(err, gitlab.ErrAuthentication) {
 				return []inventory.KubernetesManifest{}, describeError(err), true
 			}
-			if firstErr == nil {
-				firstErr = err
+			if listErr == nil {
+				listErr = err
 			}
 			continue
 		}
@@ -435,28 +464,28 @@ func analyzeKubernetesManifests(
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Path < candidates[j].Path })
 
-	var found []inventory.KubernetesManifest
-	for _, c := range candidates {
-		content, err := client.GetRawFile(ctx, p.ID, p.DefaultBranch, c.Path)
-		if err != nil {
-			if errors.Is(err, gitlab.ErrAuthentication) {
-				return found, describeError(err), true
-			}
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-
+	found, fetchErr, authFail := fetchAndParseCandidates(ctx, client, p, candidates, func(path string, content []byte) (inventory.KubernetesManifest, bool) {
 		resources := detect.ParseKubernetesManifest(content)
 		if len(resources) == 0 {
-			continue
+			return inventory.KubernetesManifest{}, false
 		}
-		found = append(found, inventory.KubernetesManifest{Path: c.Path, Resources: resources})
+		return inventory.KubernetesManifest{Path: path, Resources: resources}, true
+	})
+	if authFail {
+		return found, describeError(fetchErr), true
 	}
 
-	if firstErr != nil && len(found) == 0 {
-		return []inventory.KubernetesManifest{}, describeError(firstErr), false
+	// A fetch failure is more specific/relevant than an earlier,
+	// unrelated directory-listing failure - it's the one actually
+	// blocking "no manifests found" from being a confirmed fact here,
+	// so it takes priority when both kinds of error occurred.
+	if len(found) == 0 {
+		if fetchErr != nil {
+			return []inventory.KubernetesManifest{}, describeError(fetchErr), false
+		}
+		if listErr != nil {
+			return []inventory.KubernetesManifest{}, describeError(listErr), false
+		}
 	}
 	if found == nil {
 		found = []inventory.KubernetesManifest{}

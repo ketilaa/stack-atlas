@@ -2,6 +2,7 @@ package detect_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/ketilaa/stack-atlas/internal/detect"
 )
@@ -180,6 +181,94 @@ func TestParseKubernetesManifest_EmptyContentReturnsEmptyNotNil(t *testing.T) {
 	}
 	if len(resources) != 0 {
 		t.Errorf("resources = %+v, want empty", resources)
+	}
+}
+
+func TestParseKubernetesManifest_EphemeralContainersExtractsImages(t *testing.T) {
+	// ephemeralContainers is PodSpec's third real container list (debug
+	// containers attached via "kubectl debug") - the generic walk's
+	// whole point is covering every pod-spec shape without a per-field
+	// special case, so this must be found the same way containers/
+	// initContainers are.
+	content := []byte(`
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+    - name: web
+      image: myregistry/web:1.0.0
+  ephemeralContainers:
+    - name: debugger
+      image: myregistry/debug-tools:1.0.0
+`)
+	resources := detect.ParseKubernetesManifest(content)
+	if len(resources) != 1 {
+		t.Fatalf("got %d resources, want 1", len(resources))
+	}
+	want := map[string]bool{"myregistry/web:1.0.0": true, "myregistry/debug-tools:1.0.0": true}
+	if len(resources[0].Images) != len(want) {
+		t.Fatalf("Images = %v, want 2 entries", resources[0].Images)
+	}
+	for _, img := range resources[0].Images {
+		if !want[img] {
+			t.Errorf("unexpected image %q", img)
+		}
+	}
+}
+
+func TestParseKubernetesManifest_SkipsMalformedDocumentButContinuesToLaterValidOnes(t *testing.T) {
+	// The middle document is an unresolved Helm template (invalid
+	// standalone YAML) - it must be skipped on its own, not treated as
+	// "stop reading this file," since the third document is still real,
+	// independent evidence.
+	content := []byte(`
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: first
+---
+kind: {{ .Values.kind }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: third
+`)
+	resources := detect.ParseKubernetesManifest(content)
+	if len(resources) != 2 {
+		t.Fatalf("got %d resources, want 2 (first and third, with the malformed middle document skipped)", len(resources))
+	}
+	if resources[0].Name != "first" {
+		t.Errorf("resources[0] = %+v, want first", resources[0])
+	}
+	if resources[1].Name != "third" {
+		t.Errorf("resources[1] = %+v, want third", resources[1])
+	}
+}
+
+func TestParseKubernetesManifest_BoundedAgainstNonAdvancingDecodeErrors(t *testing.T) {
+	// An unterminated flow mapping gives the YAML decoder no way to ever
+	// reach a document boundary - every Decode call on the remaining
+	// bytes reports the identical error without advancing. Skipping a
+	// malformed document and continuing (rather than stopping the whole
+	// file on the first error) must still terminate rather than retry
+	// that same unparseable remainder forever.
+	content := []byte("kind: {{ .Values.kind\n")
+
+	resultCh := make(chan int, 1)
+	go func() {
+		resultCh <- len(detect.ParseKubernetesManifest(content))
+	}()
+
+	select {
+	case n := <-resultCh:
+		if n != 0 {
+			t.Errorf("got %d resources, want 0 for content that never resolves into a valid document", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ParseKubernetesManifest did not return within 2s - a decode error that never advances the stream must not loop forever")
 	}
 }
 

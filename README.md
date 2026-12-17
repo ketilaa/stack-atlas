@@ -287,6 +287,12 @@ statically import, which Go's result cache can get wrong otherwise (see
   template file that isn't valid standalone YAML (e.g. containing
   unresolved `{{ ... }}` placeholders) is silently skipped, not
   reported as an error.
+- A `kind: List` document (the `kubectl get -o yaml` bulk-export
+  convention, wrapping several resources under `items:`) is recorded as
+  one resource named `"List"` with no images — its embedded `items` are
+  not unwrapped into their own entries. Not yet implemented because no
+  real-world evidence has shown this convention in use; revisit once it
+  does.
 - No CI/CD parsing, dependency extraction, or security indicators yet.
 - Only one Git provider's worth of behavior exists today, so the
   provider/inventory separation is informed by a single example and may

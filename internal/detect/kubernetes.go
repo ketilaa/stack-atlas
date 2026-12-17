@@ -22,14 +22,28 @@ type k8sDocument struct {
 	Spec map[string]any `yaml:"spec"`
 }
 
+// maxManifestDocuments bounds how many documents ParseKubernetesManifest
+// will attempt to decode from a single file - a safety valve, not a
+// realistic limit (real manifest files have at most a handful of
+// documents). Without it, a document that can never be fully consumed
+// (e.g. an unresolved Helm template whose unclosed flow syntax runs to
+// EOF) can make the decoder report the identical error on every
+// subsequent Decode call without ever advancing, turning "skip this
+// malformed document and keep reading" into an infinite loop.
+const maxManifestDocuments = 1000
+
 // ParseKubernetesManifest extracts every Kubernetes/OpenShift-shaped
 // document (one with both apiVersion and kind set) from content, which
-// may contain multiple YAML documents separated by "---". Documents
-// missing apiVersion/kind, and content that isn't valid YAML at all
-// (e.g. an unresolved Helm template, which is a separate, later
-// concern), are silently excluded rather than reported as an error -
-// this function has no way to distinguish "not a manifest" from
-// "malformed," and neither case is actionable evidence.
+// may contain multiple YAML documents separated by "---". A document
+// missing apiVersion/kind, or one that isn't valid YAML at all (e.g. an
+// unresolved Helm template, which is a separate, later concern), is
+// silently skipped on its own rather than reported as an error - this
+// function has no way to distinguish "not a manifest" from "malformed,"
+// and neither case is actionable evidence. Skipping is per-document: a
+// later, independently valid document in the same file is still read
+// and returned, since the whole point of a malformed document being
+// "not actionable evidence" is that it says nothing about any other
+// document in the file.
 //
 // Result order matches the document order in content - that order can
 // be meaningful (e.g. a Namespace conventionally declared first), so
@@ -39,16 +53,13 @@ func ParseKubernetesManifest(content []byte) []inventory.KubernetesResource {
 	resources := []inventory.KubernetesResource{}
 
 	decoder := yaml.NewDecoder(bytes.NewReader(content))
-	for {
+	for attempt := 0; attempt < maxManifestDocuments; attempt++ {
 		var doc k8sDocument
 		if err := decoder.Decode(&doc); err != nil {
 			if err == io.EOF {
 				break
 			}
-			// Malformed YAML (e.g. an unresolved Helm template) - stop
-			// rather than risk acting on a partially-decoded document;
-			// whatever was already found before this point is kept.
-			break
+			continue
 		}
 		if doc.APIVersion == "" || doc.Kind == "" {
 			continue
@@ -69,13 +80,25 @@ func ParseKubernetesManifest(content []byte) []inventory.KubernetesResource {
 	return resources
 }
 
-// extractContainerImages recursively searches v for "containers" or
-// "initContainers" keys at any nesting depth, collecting the "image"
-// field of each entry found. This is deliberately generic rather than
-// hard-coding each Kind's known pod-template path (which varies -
-// Deployment/StatefulSet/DaemonSet nest one way, CronJob nests deeper
-// still), so OpenShift resources and future workload kinds are covered
-// without needing to be named individually.
+// podSpecContainerListKeys are PodSpec's three real container lists -
+// containers and initContainers are the common case, ephemeralContainers
+// holds debug containers attached via "kubectl debug". All three are
+// treated identically since the whole point of this generic walk is to
+// not need a separate per-field special case.
+var podSpecContainerListKeys = map[string]bool{
+	"containers":          true,
+	"initContainers":      true,
+	"ephemeralContainers": true,
+}
+
+// extractContainerImages recursively searches v for a PodSpec container
+// list key (see podSpecContainerListKeys) at any nesting depth,
+// collecting the "image" field of each entry found. This is
+// deliberately generic rather than hard-coding each Kind's known
+// pod-template path (which varies - Deployment/StatefulSet/DaemonSet
+// nest one way, CronJob nests deeper still), so OpenShift resources and
+// future workload kinds are covered without needing to be named
+// individually.
 func extractContainerImages(v any) []string {
 	var images []string
 
@@ -84,7 +107,7 @@ func extractContainerImages(v any) []string {
 		switch val := v.(type) {
 		case map[string]any:
 			for key, child := range val {
-				if key == "containers" || key == "initContainers" {
+				if podSpecContainerListKeys[key] {
 					if list, ok := child.([]any); ok {
 						for _, item := range list {
 							if m, ok := item.(map[string]any); ok {

@@ -271,7 +271,7 @@ like `structure_error`/`ecosystem_detection_error`'s own short-circuit.
 | `kind`        | string   | The document's `kind`, exactly as written (e.g. `"Deployment"`, `"Route"`). |
 | `name`        | string   | The resource's `metadata.name`.                                          |
 | `namespace`   | string   | The resource's `metadata.namespace`, if set. Omitted when absent.        |
-| `images`      | string[] | Every `image` field found under any `containers`/`initContainers` list anywhere in the document's `spec` (recursively, not a fixed per-`kind` path), deduplicated against itself only in that it's taken as written, sorted. Empty for a resource kind that has no pod spec (e.g. a `Service`). |
+| `images`      | string[] | Every `image` field found under any `containers`/`initContainers`/`ephemeralContainers` list anywhere in the document's `spec` (recursively, not a fixed per-`kind` path), deduplicated against itself only in that it's taken as written, sorted. Empty for a resource kind that has no pod spec (e.g. a `Service`). |
 
 ### Kubernetes manifest analysis
 
@@ -294,13 +294,18 @@ if it has both `apiVersion` and `kind` set — a document missing either
 isn't valid YAML at all) is silently skipped, not reported as an error,
 since it simply isn't manifest evidence. Helm and Kustomize templates
 are not rendered or resolved; only literal, already-concrete YAML is
-read.
+read. A `kind: List` document (the `kubectl get -o yaml` bulk-export
+convention, wrapping several resources under `items:`) is likewise not
+unwrapped — it is recorded as a single resource named `"List"` with no
+images, not as its embedded items. This is a deliberate scope
+limitation (no real-world evidence of this convention has been seen
+yet), not a bug.
 
 Image extraction walks the document's `spec` generically rather than
-hardcoding a path per `kind`: any `containers` or `initContainers` list
-found anywhere in the structure contributes its items' `image` fields.
-This means a `Deployment`'s `spec.template.spec.containers`, a
-`CronJob`'s deeply nested
+hardcoding a path per `kind`: any `containers`, `initContainers`, or
+`ephemeralContainers` list found anywhere in the structure contributes
+its items' `image` fields. This means a `Deployment`'s
+`spec.template.spec.containers`, a `CronJob`'s deeply nested
 `spec.jobTemplate.spec.template.spec.containers`, and any other
 pod-spec-shaped nesting are all found the same way, without a
 per-`kind` special case — including `kind`s this detector has never
