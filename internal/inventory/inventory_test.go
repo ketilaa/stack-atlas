@@ -232,3 +232,107 @@ func TestEntry_JSONFieldNames(t *testing.T) {
 		}
 	}
 }
+
+func TestEcosystem_JSONFieldNames(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{
+			Provider:   "gitlab",
+			ProviderID: "1",
+			Name:       "example",
+			Ecosystems: []inventory.Ecosystem{
+				{Name: "go", Evidence: []string{"go.mod"}},
+			},
+		},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []struct {
+			Ecosystems []map[string]json.RawMessage `json:"ecosystems"`
+		} `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+
+	eco := raw.Repositories[0].Ecosystems[0]
+	for _, field := range []string{"name", "evidence"} {
+		if _, ok := eco[field]; !ok {
+			t.Errorf("expected ecosystem field %q in JSON output", field)
+		}
+	}
+}
+
+func TestDocument_NilEcosystemsMarshalAsEmptyArray(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{Provider: "gitlab", ProviderID: "1", Name: "example"},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []map[string]json.RawMessage `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+	if string(raw.Repositories[0]["ecosystems"]) != "[]" {
+		t.Errorf(`ecosystems = %s, want []`, raw.Repositories[0]["ecosystems"])
+	}
+}
+
+func TestDocument_EcosystemDetectionErrorOmittedWhenEmpty(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{Provider: "gitlab", ProviderID: "1", Name: "ok", EcosystemDetectionError: ""},
+		{Provider: "gitlab", ProviderID: "2", Name: "broken", EcosystemDetectionError: "gitlab: authentication failed"},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []map[string]json.RawMessage `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+	if _, ok := raw.Repositories[0]["ecosystem_detection_error"]; ok {
+		t.Errorf("ecosystem_detection_error present for a repository with no error: %s", raw.Repositories[0]["ecosystem_detection_error"])
+	}
+	if string(raw.Repositories[1]["ecosystem_detection_error"]) != `"gitlab: authentication failed"` {
+		t.Errorf("ecosystem_detection_error = %s, want the error message quoted", raw.Repositories[1]["ecosystem_detection_error"])
+	}
+}
+
+func TestNewDocument_SortsEcosystemsAndEvidenceForDeterminism(t *testing.T) {
+	repos := []inventory.Repository{
+		{
+			Provider:   "gitlab",
+			ProviderID: "1",
+			Name:       "example",
+			Ecosystems: []inventory.Ecosystem{
+				{Name: "python", Evidence: []string{"requirements.txt"}},
+				{Name: "go", Evidence: []string{"backend/go.mod", "go.mod"}},
+			},
+		},
+	}
+
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), repos, nil)
+
+	eco := doc.Repositories[0].Ecosystems
+	if len(eco) != 2 || eco[0].Name != "go" || eco[1].Name != "python" {
+		t.Fatalf("Ecosystems order = %+v, want [go, python]", eco)
+	}
+	if eco[0].Evidence[0] != "backend/go.mod" || eco[0].Evidence[1] != "go.mod" {
+		t.Errorf("go Evidence order = %v, want [backend/go.mod, go.mod]", eco[0].Evidence)
+	}
+}

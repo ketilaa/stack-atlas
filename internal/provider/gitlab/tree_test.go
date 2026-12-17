@@ -14,7 +14,7 @@ import (
 	"github.com/ketilaa/stack-atlas/internal/provider/gitlab"
 )
 
-func TestListTopLevelTree_SinglePage(t *testing.T) {
+func TestListTree_SinglePage(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assertTreeRequest(t, r, 42, "main")
 		writeTreePage(w, []gitlab.TreeEntry{
@@ -25,9 +25,9 @@ func TestListTopLevelTree_SinglePage(t *testing.T) {
 	defer server.Close()
 
 	client := gitlab.NewClient(server.URL, testToken, false)
-	entries, err := client.ListTopLevelTree(context.Background(), 42, "main")
+	entries, err := client.ListTree(context.Background(), 42, "main", "")
 	if err != nil {
-		t.Fatalf("ListTopLevelTree() returned unexpected error: %v", err)
+		t.Fatalf("ListTree() returned unexpected error: %v", err)
 	}
 	if len(entries) != 2 {
 		t.Fatalf("got %d entries, want 2", len(entries))
@@ -40,7 +40,7 @@ func TestListTopLevelTree_SinglePage(t *testing.T) {
 	}
 }
 
-func TestListTopLevelTree_MultiplePages(t *testing.T) {
+func TestListTree_MultiplePages(t *testing.T) {
 	pages := [][]gitlab.TreeEntry{
 		{{ID: "1", Name: "a", Type: "blob", Path: "a"}},
 		{{ID: "2", Name: "b", Type: "blob", Path: "b"}},
@@ -64,9 +64,9 @@ func TestListTopLevelTree_MultiplePages(t *testing.T) {
 	defer server.Close()
 
 	client := gitlab.NewClient(server.URL, testToken, false)
-	entries, err := client.ListTopLevelTree(context.Background(), 42, "main")
+	entries, err := client.ListTree(context.Background(), 42, "main", "")
 	if err != nil {
-		t.Fatalf("ListTopLevelTree() returned unexpected error: %v", err)
+		t.Fatalf("ListTree() returned unexpected error: %v", err)
 	}
 	if len(entries) != 2 {
 		t.Fatalf("got %d entries across pages, want 2", len(entries))
@@ -76,7 +76,7 @@ func TestListTopLevelTree_MultiplePages(t *testing.T) {
 	}
 }
 
-func TestListTopLevelTree_EmptyList(t *testing.T) {
+func TestListTree_EmptyList(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assertTreeRequest(t, r, 42, "main")
 		writeTreePage(w, []gitlab.TreeEntry{}, "")
@@ -84,16 +84,16 @@ func TestListTopLevelTree_EmptyList(t *testing.T) {
 	defer server.Close()
 
 	client := gitlab.NewClient(server.URL, testToken, false)
-	entries, err := client.ListTopLevelTree(context.Background(), 42, "main")
+	entries, err := client.ListTree(context.Background(), 42, "main", "")
 	if err != nil {
-		t.Fatalf("ListTopLevelTree() returned unexpected error: %v", err)
+		t.Fatalf("ListTree() returned unexpected error: %v", err)
 	}
 	if len(entries) != 0 {
 		t.Errorf("got %d entries, want 0", len(entries))
 	}
 }
 
-func TestListTopLevelTree_UsesRefQueryParam(t *testing.T) {
+func TestListTree_UsesRefQueryParam(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.URL.Query().Get("ref"); got != "release/1.0" {
 			t.Errorf("ref query param = %q, want %q", got, "release/1.0")
@@ -103,19 +103,55 @@ func TestListTopLevelTree_UsesRefQueryParam(t *testing.T) {
 	defer server.Close()
 
 	client := gitlab.NewClient(server.URL, testToken, false)
-	if _, err := client.ListTopLevelTree(context.Background(), 42, "release/1.0"); err != nil {
-		t.Fatalf("ListTopLevelTree() returned unexpected error: %v", err)
+	if _, err := client.ListTree(context.Background(), 42, "release/1.0", ""); err != nil {
+		t.Fatalf("ListTree() returned unexpected error: %v", err)
 	}
 }
 
-func TestListTopLevelTree_AuthenticationFailure(t *testing.T) {
+func TestListTree_RootPathOmitsPathQueryParam(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("path") {
+			t.Errorf("expected no path query param for root, got %q", r.URL.Query().Get("path"))
+		}
+		writeTreePage(w, nil, "")
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	if _, err := client.ListTree(context.Background(), 42, "main", ""); err != nil {
+		t.Fatalf("ListTree() returned unexpected error: %v", err)
+	}
+}
+
+func TestListTree_SubdirectoryUsesPathQueryParam(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("path"); got != "backend/src" {
+			t.Errorf("path query param = %q, want %q", got, "backend/src")
+		}
+		writeTreePage(w, []gitlab.TreeEntry{
+			{ID: "a", Name: "pom.xml", Type: "blob", Path: "backend/src/pom.xml"},
+		}, "")
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	entries, err := client.ListTree(context.Background(), 42, "main", "backend/src")
+	if err != nil {
+		t.Fatalf("ListTree() returned unexpected error: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Path != "backend/src/pom.xml" {
+		t.Errorf("entries = %+v, want a single backend/src/pom.xml entry", entries)
+	}
+}
+
+func TestListTree_AuthenticationFailure(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer server.Close()
 
 	client := gitlab.NewClient(server.URL, testToken, false)
-	_, err := client.ListTopLevelTree(context.Background(), 42, "main")
+	_, err := client.ListTree(context.Background(), 42, "main", "")
 	if !errors.Is(err, gitlab.ErrAuthentication) {
 		t.Fatalf("err = %v, want ErrAuthentication", err)
 	}
@@ -124,14 +160,14 @@ func TestListTopLevelTree_AuthenticationFailure(t *testing.T) {
 	}
 }
 
-func TestListTopLevelTree_ServerError(t *testing.T) {
+func TestListTree_ServerError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer server.Close()
 
 	client := gitlab.NewClient(server.URL, testToken, false)
-	_, err := client.ListTopLevelTree(context.Background(), 42, "main")
+	_, err := client.ListTree(context.Background(), 42, "main", "")
 	var apiErr *gitlab.APIError
 	if !errors.As(err, &apiErr) {
 		t.Fatalf("err = %v (%T), want *gitlab.APIError", err, err)
@@ -141,7 +177,7 @@ func TestListTopLevelTree_ServerError(t *testing.T) {
 	}
 }
 
-func TestListTopLevelTree_PartialResultsReturnedOnLaterPageFailure(t *testing.T) {
+func TestListTree_PartialResultsReturnedOnLaterPageFailure(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("page") == "2" {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -152,16 +188,16 @@ func TestListTopLevelTree_PartialResultsReturnedOnLaterPageFailure(t *testing.T)
 	defer server.Close()
 
 	client := gitlab.NewClient(server.URL, testToken, false)
-	entries, err := client.ListTopLevelTree(context.Background(), 42, "main")
+	entries, err := client.ListTree(context.Background(), 42, "main", "")
 	if err == nil {
-		t.Fatal("ListTopLevelTree() expected an error from the failing second page, got nil")
+		t.Fatal("ListTree() expected an error from the failing second page, got nil")
 	}
 	if len(entries) != 1 || entries[0].Name != "a" {
 		t.Errorf("entries = %+v, want the single entry from page 1 preserved", entries)
 	}
 }
 
-func TestListTopLevelTree_AbortsOnNonAdvancingPagination(t *testing.T) {
+func TestListTree_AbortsOnNonAdvancingPagination(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeTreePage(w, []gitlab.TreeEntry{{ID: "1", Name: "a", Type: "blob", Path: "a"}}, "1")
 	}))
@@ -171,17 +207,17 @@ func TestListTopLevelTree_AbortsOnNonAdvancingPagination(t *testing.T) {
 	done := make(chan struct{})
 	var err error
 	go func() {
-		_, err = client.ListTopLevelTree(context.Background(), 42, "main")
+		_, err = client.ListTree(context.Background(), 42, "main", "")
 		close(done)
 	}()
 
 	select {
 	case <-done:
 		if err == nil {
-			t.Fatal("ListTopLevelTree() expected an error for non-advancing pagination, got nil")
+			t.Fatal("ListTree() expected an error for non-advancing pagination, got nil")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("ListTopLevelTree() did not terminate on non-advancing pagination")
+		t.Fatal("ListTree() did not terminate on non-advancing pagination")
 	}
 }
 

@@ -34,9 +34,16 @@ obvious from reading any single file.
   wire format (`Project`) only; never imports `internal/inventory`.
 - `internal/inventory` — the versioned, provider-agnostic output
   schema. Never imports a provider package.
+- `internal/detect` — pure logic deriving facts (currently: ecosystem
+  detection) from already-fetched `internal/inventory` data. No I/O of
+  its own, and never imports a provider package — if a detector needs
+  more evidence than it was given, that's `internal/discovery`'s job to
+  go fetch, not this package's.
 - `internal/discovery` — the only package allowed to import both a
   provider package and `internal/inventory`; it's where the mapping
-  from provider-specific to generic happens.
+  from provider-specific to generic happens, and where any extra I/O
+  a detector's output implies (e.g. ecosystem detection's bounded
+  subdirectory fallback) actually lives.
 - `cmd/stack-atlas` — thin CLI wiring (flags, exit codes, file I/O).
   Business logic belongs in `internal/*`, not here.
 

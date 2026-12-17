@@ -32,17 +32,27 @@ const (
 // repository; it never affects the Document-level Status, since a
 // single repository's structure-fetch failure shouldn't invalidate the
 // rest of an otherwise-successful run.
+//
+// Ecosystems is always present (an empty array when none were detected
+// - a fact, same reasoning as an empty TopLevelEntries). It's derived
+// from TopLevelEntries plus, when nothing is found there, a bounded
+// fallback lookup into subdirectories; EcosystemDetectionError is set
+// only if that fallback lookup itself failed - distinct from having
+// genuinely found no evidence. Like StructureError, it's per-repository
+// and never affects the Document-level Status.
 type Repository struct {
-	Provider          string  `json:"provider"`
-	ProviderID        string  `json:"provider_id"`
-	Name              string  `json:"name"`
-	PathWithNamespace string  `json:"path_with_namespace"`
-	DefaultBranch     string  `json:"default_branch"`
-	WebURL            string  `json:"web_url"`
-	Archived          bool    `json:"archived"`
-	LastActivityAt    string  `json:"last_activity_at"`
-	TopLevelEntries   []Entry `json:"top_level_entries"`
-	StructureError    string  `json:"structure_error,omitempty"`
+	Provider                string      `json:"provider"`
+	ProviderID              string      `json:"provider_id"`
+	Name                    string      `json:"name"`
+	PathWithNamespace       string      `json:"path_with_namespace"`
+	DefaultBranch           string      `json:"default_branch"`
+	WebURL                  string      `json:"web_url"`
+	Archived                bool        `json:"archived"`
+	LastActivityAt          string      `json:"last_activity_at"`
+	TopLevelEntries         []Entry     `json:"top_level_entries"`
+	StructureError          string      `json:"structure_error,omitempty"`
+	Ecosystems              []Ecosystem `json:"ecosystems"`
+	EcosystemDetectionError string      `json:"ecosystem_detection_error,omitempty"`
 }
 
 // Entry is a single top-level repository entry, normalized to a
@@ -51,6 +61,14 @@ type Entry struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
 	Type string `json:"type"`
+}
+
+// Ecosystem is a single detected build-system/language/framework
+// ecosystem (e.g. "go", "python"), carrying the specific file path(s)
+// that proved it - evidence-backed, not inferred from a label alone.
+type Ecosystem struct {
+	Name     string   `json:"name"`
+	Evidence []string `json:"evidence"`
 }
 
 // Document is the top-level, versioned inventory output.
@@ -87,6 +105,22 @@ func NewDocument(provider, instanceURL string, collectedAt time.Time, repos []Re
 			return entries[a].Path < entries[b].Path
 		})
 		sorted[i].TopLevelEntries = entries
+
+		if sorted[i].Ecosystems == nil {
+			sorted[i].Ecosystems = []Ecosystem{}
+		}
+		ecosystems := make([]Ecosystem, len(sorted[i].Ecosystems))
+		copy(ecosystems, sorted[i].Ecosystems)
+		for j := range ecosystems {
+			evidence := make([]string, len(ecosystems[j].Evidence))
+			copy(evidence, ecosystems[j].Evidence)
+			sort.Strings(evidence)
+			ecosystems[j].Evidence = evidence
+		}
+		sort.Slice(ecosystems, func(a, b int) bool {
+			return ecosystems[a].Name < ecosystems[b].Name
+		})
+		sorted[i].Ecosystems = ecosystems
 	}
 	sort.Slice(sorted, func(i, j int) bool {
 		return providerIDLess(sorted[i].ProviderID, sorted[j].ProviderID)

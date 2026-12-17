@@ -27,6 +27,9 @@ incompatible changes can be detected by consumers.
       "top_level_entries": [
         { "name": "cmd", "path": "cmd", "type": "directory" },
         { "name": "go.mod", "path": "go.mod", "type": "file" }
+      ],
+      "ecosystems": [
+        { "name": "go", "evidence": ["go.mod"] }
       ]
     },
     {
@@ -38,7 +41,8 @@ incompatible changes can be detected by consumers.
       "web_url": "https://gitlab.example.com/platform/legacy-import-job",
       "archived": false,
       "last_activity_at": "2024-02-01T00:00:00Z",
-      "top_level_entries": []
+      "top_level_entries": [],
+      "ecosystems": []
     },
     {
       "provider": "gitlab",
@@ -50,7 +54,25 @@ incompatible changes can be detected by consumers.
       "archived": false,
       "last_activity_at": "2026-04-01T00:00:00Z",
       "top_level_entries": [],
-      "structure_error": "gitlab: API request failed with status 404"
+      "structure_error": "gitlab: API request failed with status 404",
+      "ecosystems": [],
+      "ecosystem_detection_error": "gitlab: API request failed with status 404"
+    },
+    {
+      "provider": "gitlab",
+      "provider_id": "45",
+      "name": "api-platform",
+      "path_with_namespace": "platform/api-platform",
+      "default_branch": "main",
+      "web_url": "https://gitlab.example.com/platform/api-platform",
+      "archived": false,
+      "last_activity_at": "2026-05-01T00:00:00Z",
+      "top_level_entries": [
+        { "name": "backend", "path": "backend", "type": "directory" }
+      ],
+      "ecosystems": [
+        { "name": "jvm", "evidence": ["backend/src/pom.xml"] }
+      ]
     }
   ]
 }
@@ -82,6 +104,8 @@ incompatible changes can be detected by consumers.
 | `last_activity_at`    | string  | Provider-reported last activity timestamp.                                 |
 | `top_level_entries`   | array   | Entries at the repository root (not recursive). Always present — an empty array for a genuinely empty repository (see below) as well as when `structure_error` is set. |
 | `structure_error`     | string  | Present only if fetching this repository's structure failed. Omitted entirely on success — including for a genuinely empty repository, which is a fact, not a failure. |
+| `ecosystems`          | array   | Detected build-system/language ecosystems. Always present (an empty array when none were detected — see below). |
+| `ecosystem_detection_error` | string | Present only if ecosystem detection itself failed (couldn't fetch the data needed, not "found nothing"). Omitted on success, including when detection genuinely confirmed no evidence exists. |
 
 ### Top-level entry fields
 
@@ -90,6 +114,47 @@ incompatible changes can be detected by consumers.
 | `name` | string | Entry's file or directory name.                                   |
 | `path` | string | Entry's path (equal to `name` for a top-level entry).             |
 | `type` | string | `"file"`, `"directory"`, or `"submodule"`. An unrecognized provider type is passed through verbatim rather than dropped. |
+
+### Ecosystem fields
+
+| Field      | Type     | Description                                                              |
+|------------|----------|---------------------------------------------------------------------------|
+| `name`     | string   | Detected ecosystem: `"go"`, `"jvm"`, `"javascript"`, `"typescript"`, `"python"`, `"php"`, or `"dotnet"`. `"jvm"` (not `"java"` or `"kotlin"`) is used for Maven/Gradle markers, since a build-file name alone can't distinguish Java from Kotlin — naming it more specifically than the evidence supports would misrepresent a fact as more certain than it is. |
+| `evidence` | string[] | Path(s) of the marker file(s) that proved this ecosystem's presence, sorted. Never empty. |
+
+### Ecosystem detection
+
+Detection first looks at `top_level_entries` (free — no extra API calls,
+since increment 2 already fetched it). If that finds nothing and the
+repository has commits, it falls back to an adaptive, bounded search:
+breadth-first through subdirectories, stopping as soon as evidence is
+found or there's nothing left to explore within an internal safety
+bound. It is not a generic recursive structure scan — it exists only to
+answer "is there ecosystem evidence here," and stops the moment it has
+an answer.
+
+This distinguishes three outcomes per repository, the same facts/
+unknowns/failures principle used throughout this schema:
+
+- **Evidence found** (anywhere, root or nested): `ecosystems` is
+  non-empty, `ecosystem_detection_error` is omitted.
+- **Confirmed no evidence**: the search completed (reached the root,
+  and every reachable subdirectory, without error) and genuinely found
+  nothing. `ecosystems: []`, `ecosystem_detection_error` omitted — this
+  is a fact, not a failure.
+- **Unknown**: the search couldn't be completed (e.g. a subdirectory
+  fetch failed, or the root structure fetch itself had already failed).
+  `ecosystems: []` with `ecosystem_detection_error` set — this is
+  explicitly *not* the same as "confirmed no evidence."
+
+A single subdirectory's fetch failure during the fallback search is
+skipped rather than aborting the whole search, since evidence found
+elsewhere is still valid; it only becomes an "unknown" outcome if
+evidence is never found and at least one fetch failed along the way. An
+authentication failure is treated as systemic (same token, every call)
+and stops the search immediately, short-circuiting remaining
+repositories' detection too — matching `structure_error`'s existing
+authentication short-circuit.
 
 ### Empty repositories
 
@@ -112,12 +177,13 @@ invalidate everything else that was collected.
 collection happened, not a property of the source data. Given the same
 repositories and metadata on the provider side, every other field is
 identical between runs, including ordering: `repositories` is sorted by
-`provider_id`, and each repository's `top_level_entries` is sorted by
-`path` — neither relies on whatever order the provider's API happened to
-return results in (GitLab's tree API in particular documents no
-guaranteed stable order). This is what makes two inventory snapshots
-diffable: an unrelated reordering in the provider's response never shows
-up as a spurious change.
+`provider_id`, each repository's `top_level_entries` is sorted by
+`path`, and `ecosystems` is sorted by `name` (with each ecosystem's
+`evidence` sorted too) — none of these rely on whatever order the
+provider's API happened to return results in (GitLab's tree API in
+particular documents no guaranteed stable order). This is what makes two
+inventory snapshots diffable: an unrelated reordering in the provider's
+response never shows up as a spurious change.
 
 ## Partial and failed collection
 
@@ -132,12 +198,14 @@ result rather than always being empty.
 ## Evolution
 
 This schema deliberately only models what's been collected so far:
-repository identity/metadata (increment 1) and top-level repository
-structure (increment 2). It is expected to grow additive fields (e.g.
-language detection, CI configuration, dependency facts) in later
-increments without requiring a schema version bump, as long as existing
-fields keep their meaning. A breaking change (renaming or removing a
-field, changing its type or semantics) will bump `schema_version`.
-`top_level_entries` is itself an example of this: increment 3 (language/
-build-system detection) is expected to read it as evidence rather than
-re-fetching repository structure on its own.
+repository identity/metadata (increment 1), top-level repository
+structure (increment 2), and detected build/language ecosystems
+(increment 3). It is expected to grow additive fields (e.g. CI
+configuration, dependency facts) in later increments without requiring
+a schema version bump, as long as existing fields keep their meaning. A
+breaking change (renaming or removing a field, changing its type or
+semantics) will bump `schema_version`. `ecosystems` is itself an example
+of the pattern continuing: increment 3 read `top_level_entries` as
+evidence rather than re-fetching repository structure on its own, and
+later increments (e.g. Dockerfile or dependency analysis) are expected
+to read `ecosystems`/`top_level_entries` the same way.

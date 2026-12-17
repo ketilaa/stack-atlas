@@ -35,19 +35,26 @@ reproducible, and traceable to source.
   activity timestamp.
 - Discovers each repository's top-level structure (file/directory/
   submodule names, not recursive, no content read) without cloning —
-  evidence later increments (language detection, etc.) can build on
-  instead of re-fetching it themselves.
+  evidence later increments build on instead of re-fetching it
+  themselves.
+- Detects build-system/language ecosystems (currently: Go, JVM
+  (Maven/Gradle), JavaScript, TypeScript, Python, PHP, .NET) from that
+  structure. Looks at the root first; if nothing's there, falls back to
+  an adaptive, bounded search into subdirectories that stops as soon as
+  evidence is found — see `docs/SCHEMA.md`'s "Ecosystem detection"
+  section for exactly how facts/unknowns/failures are distinguished
+  here.
 - Writes a versioned, structured JSON inventory (see `docs/SCHEMA.md`).
 - Reports collection failures (authentication, network, API errors)
   clearly, without ever logging, printing, or writing the access token.
-  A single repository's structure-fetch failure is recorded on that
-  repository only and never fails the whole run.
+  A single repository's structure-fetch or ecosystem-detection failure
+  is recorded on that repository only and never fails the whole run.
 
 **Not yet implemented:** cloning or reading repository file *contents*,
-recursive/deep structure discovery, language or framework detection,
-Docker/Kubernetes/Helm analysis, CI/CD parsing, dependency extraction,
-cross-repository relationships, security indicators, AI-assisted
-analysis, and any Git provider other than GitLab. See `docs/ROADMAP.md`.
+unbounded/generic recursive structure discovery, Docker/Kubernetes/Helm
+analysis, CI/CD parsing, dependency extraction, cross-repository
+relationships, security indicators, AI-assisted analysis, and any Git
+provider other than GitLab. See `docs/ROADMAP.md`.
 
 ## Prerequisites
 
@@ -174,6 +181,9 @@ inventory file is written in that case).
       "top_level_entries": [
         { "name": "cmd", "path": "cmd", "type": "directory" },
         { "name": "go.mod", "path": "go.mod", "type": "file" }
+      ],
+      "ecosystems": [
+        { "name": "go", "evidence": ["go.mod"] }
       ]
     }
   ]
@@ -186,11 +196,14 @@ semantics.
 ## Running tests
 
 ```sh
-go test ./...
+go test -count=1 ./...
 ```
 
 All tests run against mocked HTTP servers (`net/http/httptest`) and do
-not require access to a real GitLab instance.
+not require access to a real GitLab instance. Use `-count=1`, not plain
+`go test` — one test's correctness depends on files it doesn't
+statically import, which Go's result cache can get wrong otherwise (see
+`CLAUDE.md`).
 
 ## Current limitations
 
@@ -199,15 +212,25 @@ not require access to a real GitLab instance.
 - No retry/backoff for transient errors or GitLab rate limiting (HTTP
   429 is currently surfaced as a plain collection failure).
 - No repository file *content* access (cloning, reading file bytes) —
-  only top-level structure (names/paths/types) is discovered.
-- Structure discovery is top-level only, not recursive — a file nested
-  in a subfolder isn't seen yet.
-- Structure discovery fetches one repository at a time, sequentially —
-  on an instance with hundreds of repositories, total run time scales
-  linearly with repository count. Not optimized yet since it hasn't
-  been shown to be a real bottleneck; a bulk/concurrent fetch is a
-  candidate if it becomes one.
-- No scanning of build systems, containers, Kubernetes manifests,
+  only structure (names/paths/types) and ecosystem markers' presence
+  are discovered, never a marker file's actual contents.
+- Structure discovery itself (`top_level_entries`) is top-level only,
+  not recursive. Ecosystem detection can look deeper than that (an
+  adaptive, bounded fallback search), but only as far as it needs to
+  find evidence — it stops as soon as it does, so it won't necessarily
+  find every component in a repo with multiple ones at different
+  depths.
+- Structure and ecosystem-detection fetches run one repository at a
+  time, sequentially — on an instance with hundreds of repositories,
+  total run time scales with repository count. Not optimized yet since
+  it hasn't been shown to be a real bottleneck; a bulk/concurrent fetch
+  is a candidate if it becomes one.
+- Ecosystem detection is filename-based presence detection only (does a
+  known marker file exist), not content parsing — no dependency
+  extraction from `go.mod`/`package.json`/etc. yet, and Maven/Gradle
+  markers are reported as `"jvm"` rather than distinguishing Java from
+  Kotlin, which a filename alone can't do.
+- No scanning of containers, Kubernetes manifests,
   CI/CD, dependencies, or security indicators yet.
 - Only one Git provider's worth of behavior exists today, so the
   provider/inventory separation is informed by a single example and may

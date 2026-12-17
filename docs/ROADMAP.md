@@ -31,21 +31,32 @@ change as earlier increments reveal better next steps.
    confirmed this gap actually matters — several repositories exposed
    no build-system evidence at the root, only directories that may
    hold it. Rather than retroactively widening this increment's scope
-   with generic recursion, increment 3 below takes on a bounded,
-   targeted lookup of its own.
+   with generic recursion, increment 3 took on a bounded, targeted
+   lookup of its own instead.
+3. **Build systems, languages and frameworks detection.** Detects
+   ecosystems (Go, JVM, JavaScript, TypeScript, Python, PHP, .NET) via
+   marker filenames in the structure from (2), as a pure, I/O-free
+   function (`internal/detect`) over already-fetched data. When root
+   evidence is absent, `internal/discovery` falls back to an adaptive,
+   bounded breadth-first search into subdirectories that stops the
+   moment it finds evidence (not a fixed depth number, and not a
+   generic recursive structure-discovery increment under another name)
+   — confirmed by a real case at least two directory levels deep. A
+   search that can't be completed (a fetch fails) is reported as
+   unknown (`ecosystem_detection_error`), distinct from a search that
+   completes and genuinely finds nothing. See `docs/SCHEMA.md`'s
+   "Ecosystem detection" section.
+
+   Known, deliberately deferred: detection is filename-presence only,
+   not content parsing (no distinguishing Java from Kotlin via a
+   Maven/Gradle marker alone - reported as `"jvm"`), and the adaptive
+   search stops at first evidence, so a monorepo with multiple
+   components at different depths may not have all of them detected -
+   that's increment 11's concern (sub-repository granularity), not
+   this one's.
 
 ## Hypothesized next increments
 
-3. **Build systems, languages and frameworks detection.** Identify
-   language/build-tool signals (e.g. `go.mod`, `package.json`,
-   `pom.xml`) from the structure discovered in (2). Includes its own
-   bounded, targeted descent into subdirectories that look like
-   component roots when root-level evidence is absent — scoped to what
-   detection actually needs, rather than first building a generic
-   "deep structure discovery" increment on top of (2). Confirmed real
-   case: at least two directory levels deep, not just one — the
-   lookup depth needs to actually cover that, not just nominally
-   gesture at "deeper than root."
 4. **Dockerfile analysis.** Parse Dockerfiles for base images, exposed
    ports, and build stages.
 5. **Kubernetes manifest analysis.** Discover and parse plain Kubernetes
