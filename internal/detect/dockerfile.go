@@ -57,16 +57,23 @@ func ParseDockerfile(content []byte) ([]inventory.DockerfileStage, []string) {
 }
 
 // parseFromInstruction parses the arguments of a FROM instruction:
-// "<image> [AS <name>]". args is the instruction's fields excluding
-// "FROM" itself.
+// "[--flag ...] <image> [AS <name>]". args is the instruction's fields
+// excluding "FROM" itself. Leading flags (e.g. "--platform=...") are
+// skipped rather than mistaken for the image - "--platform" in
+// particular is a common real-world multi-arch build pattern, not a
+// rare edge case.
 func parseFromInstruction(args []string) (inventory.DockerfileStage, bool) {
-	if len(args) == 0 {
+	i := 0
+	for i < len(args) && strings.HasPrefix(args[i], "--") {
+		i++
+	}
+	if i >= len(args) {
 		return inventory.DockerfileStage{}, false
 	}
 
-	stage := inventory.DockerfileStage{BaseImage: args[0]}
-	if len(args) >= 3 && strings.EqualFold(args[1], "AS") {
-		stage.Name = args[2]
+	stage := inventory.DockerfileStage{BaseImage: args[i]}
+	if i+2 < len(args) && strings.EqualFold(args[i+1], "AS") {
+		stage.Name = args[i+2]
 	}
 	return stage, true
 }

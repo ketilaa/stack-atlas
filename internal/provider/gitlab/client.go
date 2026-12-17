@@ -90,17 +90,21 @@ func paginationQuery(page int) url.Values {
 }
 
 // doRequest issues an authenticated GET request and returns the raw
-// response once it's confirmed successful (status 2xx). The caller is
-// responsible for closing resp.Body and reading it however it needs to
-// (JSON-decoding for list endpoints, raw bytes for file content) -
-// shared by every GitLab endpoint this client calls, regardless of
-// response shape.
-func (c *Client) doRequest(ctx context.Context, endpoint string) (*http.Response, error) {
+// response once it's confirmed successful (status 2xx). accept sets the
+// Accept header if non-empty - callers reading JSON pass
+// "application/json"; callers reading raw file content pass "" to send
+// no preference. The caller is responsible for closing resp.Body and
+// reading it however it needs to - shared by every GitLab endpoint this
+// client calls, regardless of response shape.
+func (c *Client) doRequest(ctx context.Context, endpoint, accept string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("gitlab: building request: %w", err)
 	}
 	req.Header.Set("PRIVATE-TOKEN", c.token)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -123,7 +127,7 @@ func (c *Client) doRequest(ctx context.Context, endpoint string) (*http.Response
 // into dst, returning the X-Next-Page header for pagination. Shared by
 // every paginated GitLab list endpoint this client calls.
 func (c *Client) doGet(ctx context.Context, endpoint string, dst any) (nextPage string, err error) {
-	resp, err := c.doRequest(ctx, endpoint)
+	resp, err := c.doRequest(ctx, endpoint, "application/json")
 	if err != nil {
 		return "", err
 	}

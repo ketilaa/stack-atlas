@@ -947,6 +947,41 @@ func TestRun_DockerfileFetchFailureRecordedWithoutFailingRun(t *testing.T) {
 	}
 }
 
+func TestRun_DockerfileAnalysisErrorIsDeterministicAcrossCandidateOrder(t *testing.T) {
+	// Two Dockerfile candidates, both failing with different status
+	// codes, deliberately listed in reverse-alphabetical order - as if
+	// that's just how the provider's unordered tree API happened to
+	// respond this run. Which error gets reported must not depend on
+	// that order.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/Dockerfile/raw"):
+			w.WriteHeader(http.StatusNotFound)
+		case strings.Contains(r.URL.Path, "/Dockerfile.ci/raw"):
+			w.WriteHeader(http.StatusInternalServerError)
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":"a","name":"Dockerfile.ci","type":"blob","path":"Dockerfile.ci"},{"id":"b","name":"Dockerfile","type":"blob","path":"Dockerfile"}]`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if !strings.Contains(repo.DockerfileAnalysisError, "404") {
+		t.Errorf("DockerfileAnalysisError = %q, want it to deterministically reference the 404 from \"Dockerfile\" (sorted before \"Dockerfile.ci\"), regardless of API response order", repo.DockerfileAnalysisError)
+	}
+}
+
 func TestRun_DockerfileAnalysisSkippedWhenStructureFetchFailed(t *testing.T) {
 	dockerfileRequested := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

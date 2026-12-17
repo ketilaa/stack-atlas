@@ -172,6 +172,21 @@ func TestListProjects_UsesPrivateTokenHeaderNotURL(t *testing.T) {
 	}
 }
 
+func TestListProjects_SetsAcceptJSONHeader(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Accept"); got != "application/json" {
+			t.Errorf("Accept header = %q, want application/json", got)
+		}
+		writeProjectsPage(w, nil, "")
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	if _, err := client.ListProjects(context.Background()); err != nil {
+		t.Fatalf("ListProjects() returned unexpected error: %v", err)
+	}
+}
+
 func TestListProjects_DefaultScopeRequestsMembershipOnly(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.URL.Query().Get("membership"); got != "true" {

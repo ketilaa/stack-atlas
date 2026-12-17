@@ -24,7 +24,7 @@ func (c *Client) GetRawFile(ctx context.Context, projectID int, ref, filePath st
 
 	endpoint := fmt.Sprintf("/api/v4/projects/%d/repository/files/%s/raw", projectID, url.PathEscape(filePath))
 
-	resp, err := c.doRequest(ctx, c.buildURL(endpoint, q))
+	resp, err := c.doRequest(ctx, c.buildURL(endpoint, q), "")
 	if err != nil {
 		return nil, err
 	}

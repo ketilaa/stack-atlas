@@ -25,6 +25,20 @@ func TestParseDockerfile_NamedStage(t *testing.T) {
 	}
 }
 
+func TestParseDockerfile_PlatformFlagSkipped(t *testing.T) {
+	stages, _ := detect.ParseDockerfile([]byte("FROM --platform=linux/amd64 golang:1.25 AS builder\n"))
+	if len(stages) != 1 || stages[0].BaseImage != "golang:1.25" || stages[0].Name != "builder" {
+		t.Fatalf("stages = %+v, want a single golang:1.25 stage named builder (the --platform flag must not be mistaken for the image)", stages)
+	}
+}
+
+func TestParseDockerfile_PlatformFlagWithoutStageName(t *testing.T) {
+	stages, _ := detect.ParseDockerfile([]byte("FROM --platform=$BUILDPLATFORM alpine:3\n"))
+	if len(stages) != 1 || stages[0].BaseImage != "alpine:3" || stages[0].Name != "" {
+		t.Fatalf("stages = %+v, want a single unnamed alpine:3 stage", stages)
+	}
+}
+
 func TestParseDockerfile_MultiStageBuild(t *testing.T) {
 	content := []byte(`FROM node:20 AS builder
 WORKDIR /app

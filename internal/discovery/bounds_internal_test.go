@@ -40,13 +40,13 @@ func TestWalkSubdirectories_BoundExhaustedReportsIncomplete(t *testing.T) {
 		rootEntries = append(rootEntries, inventory.Entry{Name: name, Path: name, Type: "directory"})
 	}
 
-	entries, err := walkSubdirectories(context.Background(), client, p, rootEntries, func([]inventory.Entry) bool {
-		return false // never satisfied - forces exhausting the bound
+	entries, err := walkSubdirectories(context.Background(), client, p, rootEntries, func(entries []inventory.Entry) ([]inventory.Entry, bool) {
+		return entries, false // never satisfied - forces exhausting the bound
 	})
 	if err == nil {
 		t.Fatal("walkSubdirectories() expected an error when the search bound is exhausted with directories still unexplored, got nil")
 	}
 	if entries != nil {
-		t.Errorf("entries = %+v, want nil alongside the error", entries)
+		t.Errorf("entries = %+v, want nil (the zero value) alongside the error", entries)
 	}
 }

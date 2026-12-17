@@ -164,8 +164,9 @@ func detectRepositoryEcosystems(
 // looking for ecosystem evidence, stopping as soon as any directory's
 // entries yield one.
 func detectEcosystemsDeeper(ctx context.Context, client *gitlab.Client, p gitlab.Project, rootEntries []inventory.Entry) ([]inventory.Ecosystem, error) {
-	entries, err := walkSubdirectories(ctx, client, p, rootEntries, func(entries []inventory.Entry) bool {
-		return len(detect.DetectEcosystems(entries)) > 0
+	result, err := walkSubdirectories(ctx, client, p, rootEntries, func(entries []inventory.Entry) ([]inventory.Ecosystem, bool) {
+		eco := detect.DetectEcosystems(entries)
+		return eco, len(eco) > 0
 	})
 	if err != nil {
 		if errors.Is(err, gitlab.ErrAuthentication) {
@@ -173,19 +174,17 @@ func detectEcosystemsDeeper(ctx context.Context, client *gitlab.Client, p gitlab
 		}
 		return nil, errors.New("gitlab: ecosystem evidence search could not be completed for one or more subdirectories")
 	}
-	if entries == nil {
-		return nil, nil
-	}
-	return detect.DetectEcosystems(entries), nil
+	return result, nil
 }
 
 // walkSubdirectories performs an adaptive, breadth-first walk of p's
 // subdirectories (starting from rootEntries' directories, visited in a
-// deterministic sorted order - see directoryPaths), calling found at
-// each directory's entries and stopping as soon as it reports true or
-// there's nothing left to explore, bounded by maxSearchDirs total
-// directory fetches. On a match, it returns that directory's entries so
-// the caller can extract whatever evidence it was looking for.
+// deterministic sorted order - see directoryPaths), calling check at
+// each directory's entries and stopping as soon as it reports a match
+// or there's nothing left to explore, bounded by maxSearchDirs total
+// directory fetches. On a match, it returns check's own result
+// directly - callers don't need to recompute anything check already
+// derived from those entries.
 //
 // A single subdirectory's fetch failure (other than authentication) is
 // skipped rather than aborting the whole walk, since evidence elsewhere
@@ -194,13 +193,14 @@ func detectEcosystemsDeeper(ctx context.Context, client *gitlab.Client, p gitlab
 // way, or the search bound was reached while directories were still
 // left unexplored; either way, this search never finished, so "found
 // nothing" would be a false confidence it didn't earn.
-func walkSubdirectories(
+func walkSubdirectories[T any](
 	ctx context.Context,
 	client *gitlab.Client,
 	p gitlab.Project,
 	rootEntries []inventory.Entry,
-	found func(entries []inventory.Entry) bool,
-) ([]inventory.Entry, error) {
+	check func(entries []inventory.Entry) (result T, matched bool),
+) (T, error) {
+	var zero T
 	queue := directoryPaths(rootEntries)
 	visited := 0
 	incomplete := false
@@ -213,15 +213,15 @@ func walkSubdirectories(
 		tree, err := client.ListTree(ctx, p.ID, p.DefaultBranch, dir)
 		if err != nil {
 			if errors.Is(err, gitlab.ErrAuthentication) {
-				return nil, err
+				return zero, err
 			}
 			incomplete = true
 			continue
 		}
 
 		entries := mapEntries(tree)
-		if found(entries) {
-			return entries, nil
+		if result, matched := check(entries); matched {
+			return result, nil
 		}
 		queue = append(queue, directoryPaths(entries)...)
 	}
@@ -231,9 +231,9 @@ func walkSubdirectories(
 	}
 
 	if incomplete {
-		return nil, errIncompleteSearch
+		return zero, errIncompleteSearch
 	}
-	return nil, nil
+	return zero, nil
 }
 
 // errIncompleteSearch indicates a walkSubdirectories search ended
@@ -318,6 +318,12 @@ func dockerfileCandidates(entries []inventory.Entry) []inventory.Entry {
 			candidates = append(candidates, e)
 		}
 	}
+	// Sorted for the same reason directoryPaths is: GitLab's tree API
+	// documents no guaranteed stable order, and analyzeDockerfiles
+	// reports the first fetch failure it sees when multiple candidates
+	// fail - without a fixed order, which failure gets reported could
+	// vary between runs of an unchanged repository.
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Path < candidates[j].Path })
 	return candidates
 }
 
@@ -325,8 +331,9 @@ func dockerfileCandidates(entries []inventory.Entry) []inventory.Entry {
 // walkSubdirectories) looking for a Dockerfile-named file, stopping as
 // soon as any directory's entries contain one.
 func dockerfileCandidatesDeeper(ctx context.Context, client *gitlab.Client, p gitlab.Project, rootEntries []inventory.Entry) ([]inventory.Entry, error) {
-	entries, err := walkSubdirectories(ctx, client, p, rootEntries, func(entries []inventory.Entry) bool {
-		return len(dockerfileCandidates(entries)) > 0
+	result, err := walkSubdirectories(ctx, client, p, rootEntries, func(entries []inventory.Entry) ([]inventory.Entry, bool) {
+		candidates := dockerfileCandidates(entries)
+		return candidates, len(candidates) > 0
 	})
 	if err != nil {
 		if errors.Is(err, gitlab.ErrAuthentication) {
@@ -334,7 +341,7 @@ func dockerfileCandidatesDeeper(ctx context.Context, client *gitlab.Client, p gi
 		}
 		return nil, errors.New("gitlab: Dockerfile search could not be completed for one or more subdirectories")
 	}
-	return dockerfileCandidates(entries), nil
+	return result, nil
 }
 
 // looksLikeDockerfile matches the two overwhelmingly dominant real-world
