@@ -50,12 +50,27 @@ func run(args []string, stderr io.Writer) int {
 	}
 
 	if doc.Status != inventory.StatusSuccess {
-		fmt.Fprintf(stderr, "stack-atlas: collection failed: %v\n", doc.Errors)
+		fmt.Fprintf(stderr, "stack-atlas: collection failed: %v%s\n", doc.Errors, structureErrorSummary(doc.Repositories))
 		return 1
 	}
 
-	fmt.Fprintf(stderr, "stack-atlas: discovered %d repositories, written to %s\n", len(doc.Repositories), cfg.OutputPath)
+	fmt.Fprintf(stderr, "stack-atlas: discovered %d repositories%s, written to %s\n", len(doc.Repositories), structureErrorSummary(doc.Repositories), cfg.OutputPath)
 	return 0
+}
+
+// structureErrorSummary returns a parenthetical like " (2 with structure
+// errors)" when any repository's structure fetch failed, or "" otherwise.
+func structureErrorSummary(repos []inventory.Repository) string {
+	n := 0
+	for _, r := range repos {
+		if r.StructureError != "" {
+			n++
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (%d with structure errors)", n)
 }
 
 func writeDocument(path string, doc inventory.Document) error {

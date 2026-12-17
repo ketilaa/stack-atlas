@@ -25,15 +25,32 @@ const (
 // Repository is a single discovered repository, normalized to a
 // provider-agnostic shape. ProviderID is the provider's own stable
 // identifier (not assumed unique across providers or instances).
+//
+// TopLevelEntries is always present (an empty array for a genuinely
+// empty repository, which is a fact, not a failure). StructureError is
+// set only when fetching the structure itself failed for this specific
+// repository; it never affects the Document-level Status, since a
+// single repository's structure-fetch failure shouldn't invalidate the
+// rest of an otherwise-successful run.
 type Repository struct {
-	Provider          string `json:"provider"`
-	ProviderID        string `json:"provider_id"`
-	Name              string `json:"name"`
-	PathWithNamespace string `json:"path_with_namespace"`
-	DefaultBranch     string `json:"default_branch"`
-	WebURL            string `json:"web_url"`
-	Archived          bool   `json:"archived"`
-	LastActivityAt    string `json:"last_activity_at"`
+	Provider          string  `json:"provider"`
+	ProviderID        string  `json:"provider_id"`
+	Name              string  `json:"name"`
+	PathWithNamespace string  `json:"path_with_namespace"`
+	DefaultBranch     string  `json:"default_branch"`
+	WebURL            string  `json:"web_url"`
+	Archived          bool    `json:"archived"`
+	LastActivityAt    string  `json:"last_activity_at"`
+	TopLevelEntries   []Entry `json:"top_level_entries"`
+	StructureError    string  `json:"structure_error,omitempty"`
+}
+
+// Entry is a single top-level repository entry, normalized to a
+// provider-agnostic shape. Type is "file", "directory", or "submodule".
+type Entry struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Type string `json:"type"`
 }
 
 // Document is the top-level, versioned inventory output.
@@ -47,9 +64,12 @@ type Document struct {
 	Repositories  []Repository `json:"repositories"`
 }
 
-// NewDocument assembles a Document, sorting repositories by provider ID so
-// that equivalent source data always produces byte-equivalent output
-// regardless of the order the provider API returned results in.
+// NewDocument assembles a Document, sorting repositories by provider ID,
+// and each repository's top-level entries by path, so that equivalent
+// source data always produces byte-equivalent output regardless of the
+// order a provider's API happened to return results in - GitLab's tree
+// API in particular documents no guaranteed stable order, so relying on
+// it would make snapshot diffs noisy even when nothing actually changed.
 //
 // A non-empty errs marks the document as StatusFailed; collected
 // repositories (if any were gathered before the failure) are still
@@ -57,6 +77,17 @@ type Document struct {
 func NewDocument(provider, instanceURL string, collectedAt time.Time, repos []Repository, errs []string) Document {
 	sorted := make([]Repository, len(repos))
 	copy(sorted, repos)
+	for i := range sorted {
+		if sorted[i].TopLevelEntries == nil {
+			sorted[i].TopLevelEntries = []Entry{}
+		}
+		entries := make([]Entry, len(sorted[i].TopLevelEntries))
+		copy(entries, sorted[i].TopLevelEntries)
+		sort.Slice(entries, func(a, b int) bool {
+			return entries[a].Path < entries[b].Path
+		})
+		sorted[i].TopLevelEntries = entries
+	}
 	sort.Slice(sorted, func(i, j int) bool {
 		return providerIDLess(sorted[i].ProviderID, sorted[j].ProviderID)
 	})

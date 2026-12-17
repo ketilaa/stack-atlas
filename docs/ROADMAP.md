@@ -14,12 +14,24 @@ change as earlier increments reveal better next steps.
    GitLab.com instance, enumerate accessible repositories, and emit a
    versioned JSON inventory with basic metadata. See the README and
    `docs/SCHEMA.md`.
+2. **Repository file and structure discovery.** Enumerate each
+   repository's top-level structure (file/directory/submodule names,
+   not recursive, no content read) without a full clone, so later
+   detection increments have real evidence to build on rather than
+   guesses. A repository's own structure-fetch failure is recorded on
+   that repository only (`structure_error`) and never fails the whole
+   run; an empty repository (no commits) is reported as a fact
+   (`top_level_entries: []`), not an error. See `docs/SCHEMA.md`.
+
+   Known, deliberately deferred gap: some real repositories keep
+   classification-relevant files in subfolders rather than at the
+   root. This increment doesn't look there — extending structure
+   discovery (e.g. bounded recursion) is a candidate revision once that
+   pattern is confirmed to matter for later increments, not something
+   to pre-build speculatively now.
 
 ## Hypothesized next increments
 
-2. **Repository file and structure discovery.** Enumerate top-level
-   structure of each repository (without a full clone) to ground later
-   detection increments in real evidence rather than guesses.
 3. **Build systems, languages and frameworks detection.** Identify
    language/build-tool signals (e.g. `go.mod`, `package.json`,
    `pom.xml`) from the structure discovered in (2).
