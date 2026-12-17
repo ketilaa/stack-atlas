@@ -58,11 +58,15 @@ curl -fsSL https://raw.githubusercontent.com/ketilaa/stack-atlas/main/install.sh
 ```
 
 This detects your OS/architecture (linux or darwin, amd64 or arm64),
-downloads the matching binary from the `latest` release, verifies it
-against the published `checksums.txt`, and installs it to
-`/usr/local/bin` (or `~/.local/bin` if that isn't writable — add it to
-your `PATH` if so). As with any installer fetched over the network, you
-can inspect [`install.sh`](install.sh) before piping it into a shell.
+downloads the matching binary from the `latest` release, and verifies it
+against the published `checksums.txt`. It **never invokes `sudo`**: it
+installs to `/usr/local/bin` only if that's already writable by your
+user, and otherwise falls back to `~/.local/bin` (printing a note if you
+need to add that to your `PATH`). To install system-wide on a machine
+where `/usr/local/bin` requires elevated permissions, run the script
+with `sudo` yourself, or set `STACK_ATLAS_INSTALL_DIR` to a directory you
+control. As with any installer fetched over the network, you can inspect
+[`install.sh`](install.sh) before piping it into a shell.
 
 ### Prebuilt binary (manual)
 

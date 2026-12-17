@@ -88,12 +88,16 @@ tar -C "$tmpdir" -xzf "${tmpdir}/${asset}"
 extracted_dir="${tmpdir}/${bin_name}_${goos}_${goarch}"
 [ -x "${extracted_dir}/${bin_name}" ] || die "expected binary not found after extraction"
 
+# Never elevates privileges: /usr/local/bin is only used if it is already
+# writable by the current user. Otherwise this falls back to a per-user
+# directory rather than prompting for sudo inside a piped script.
 install_dir="${STACK_ATLAS_INSTALL_DIR:-}"
 if [ -z "$install_dir" ]; then
 	if [ -w "/usr/local/bin" ]; then
 		install_dir="/usr/local/bin"
 	else
 		install_dir="${HOME}/.local/bin"
+		log "/usr/local/bin is not writable; installing to ${install_dir} instead (no sudo will be used)"
 	fi
 fi
 mkdir -p "$install_dir"
