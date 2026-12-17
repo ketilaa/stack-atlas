@@ -195,6 +195,11 @@ not require access to a real GitLab instance.
   provider/inventory separation is informed by a single example and may
   need to flex once a second provider or scanner is added.
 
+## Security
+
+See [`SECURITY.md`](SECURITY.md) for the vulnerability reporting
+process and the security properties Stack Atlas commits to.
+
 ## License
 
 MIT — see `LICENSE`.
