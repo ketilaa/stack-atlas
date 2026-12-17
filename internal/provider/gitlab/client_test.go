@@ -3,11 +3,13 @@ package gitlab_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ketilaa/stack-atlas/internal/provider/gitlab"
 )
@@ -24,7 +26,7 @@ func TestListProjects_SinglePage(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := gitlab.NewClient(server.URL, testToken)
+	client := gitlab.NewClient(server.URL, testToken, false)
 	projects, err := client.ListProjects(context.Background())
 	if err != nil {
 		t.Fatalf("ListProjects() returned unexpected error: %v", err)
@@ -68,7 +70,7 @@ func TestListProjects_MultiplePages(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := gitlab.NewClient(server.URL, testToken)
+	client := gitlab.NewClient(server.URL, testToken, false)
 	projects, err := client.ListProjects(context.Background())
 	if err != nil {
 		t.Fatalf("ListProjects() returned unexpected error: %v", err)
@@ -88,7 +90,7 @@ func TestListProjects_EmptyList(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := gitlab.NewClient(server.URL, testToken)
+	client := gitlab.NewClient(server.URL, testToken, false)
 	projects, err := client.ListProjects(context.Background())
 	if err != nil {
 		t.Fatalf("ListProjects() returned unexpected error: %v", err)
@@ -105,7 +107,7 @@ func TestListProjects_AuthenticationFailure(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := gitlab.NewClient(server.URL, testToken)
+	client := gitlab.NewClient(server.URL, testToken, false)
 	_, err := client.ListProjects(context.Background())
 	if err == nil {
 		t.Fatal("ListProjects() expected error for 401 response, got nil")
@@ -125,7 +127,7 @@ func TestListProjects_ServerError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := gitlab.NewClient(server.URL, testToken)
+	client := gitlab.NewClient(server.URL, testToken, false)
 	_, err := client.ListProjects(context.Background())
 	if err == nil {
 		t.Fatal("ListProjects() expected error for 500 response, got nil")
@@ -142,7 +144,7 @@ func TestListProjects_NeverLeaksTokenInErrorOnMalformedBody(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := gitlab.NewClient(server.URL, testToken)
+	client := gitlab.NewClient(server.URL, testToken, false)
 	_, err := client.ListProjects(context.Background())
 	if err == nil {
 		t.Fatal("ListProjects() expected error for malformed body, got nil")
@@ -164,9 +166,118 @@ func TestListProjects_UsesPrivateTokenHeaderNotURL(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := gitlab.NewClient(server.URL, testToken)
+	client := gitlab.NewClient(server.URL, testToken, false)
 	if _, err := client.ListProjects(context.Background()); err != nil {
 		t.Fatalf("ListProjects() returned unexpected error: %v", err)
+	}
+}
+
+func TestListProjects_DefaultScopeRequestsMembershipOnly(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("membership"); got != "true" {
+			t.Errorf("membership query param = %q, want true", got)
+		}
+		writeProjectsPage(w, nil, "")
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	if _, err := client.ListProjects(context.Background()); err != nil {
+		t.Fatalf("ListProjects() returned unexpected error: %v", err)
+	}
+}
+
+func TestListProjects_AllProjectsOmitsMembershipFilter(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("membership") {
+			t.Errorf("expected no membership query param when allProjects=true, got %q", r.URL.Query().Get("membership"))
+		}
+		writeProjectsPage(w, nil, "")
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, true)
+	if _, err := client.ListProjects(context.Background()); err != nil {
+		t.Fatalf("ListProjects() returned unexpected error: %v", err)
+	}
+}
+
+func TestListProjects_DoesNotFollowCrossHostRedirect(t *testing.T) {
+	var otherHostHit bool
+	otherHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherHostHit = true
+		if r.Header.Get("PRIVATE-TOKEN") != "" {
+			t.Errorf("token was sent to the redirect target")
+		}
+		writeProjectsPage(w, nil, "")
+	}))
+	defer otherHost.Close()
+
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, otherHost.URL+"/api/v4/projects", http.StatusFound)
+	}))
+	defer redirecting.Close()
+
+	client := gitlab.NewClient(redirecting.URL, testToken, false)
+	_, err := client.ListProjects(context.Background())
+	if err == nil {
+		t.Fatal("ListProjects() expected an error for a redirect response, got nil")
+	}
+	if otherHostHit {
+		t.Error("client followed the redirect and leaked the token to a different host")
+	}
+	var apiErr *gitlab.APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("error = %v (%T), want *gitlab.APIError", err, err)
+	}
+	if apiErr.StatusCode != http.StatusFound {
+		t.Errorf("APIError.StatusCode = %d, want %d", apiErr.StatusCode, http.StatusFound)
+	}
+}
+
+func TestListProjects_PartialResultsReturnedOnLaterPageFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "2" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		writeProjectsPage(w, []gitlab.Project{{ID: 1, Name: "p1"}}, "2")
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	projects, err := client.ListProjects(context.Background())
+	if err == nil {
+		t.Fatal("ListProjects() expected an error from the failing second page, got nil")
+	}
+	if len(projects) != 1 || projects[0].Name != "p1" {
+		t.Errorf("projects = %+v, want the single project gathered from page 1 to be preserved", projects)
+	}
+}
+
+func TestListProjects_AbortsOnNonAdvancingPagination(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Always claims "page 1" is next, which would loop forever without
+		// a guard against revisiting an already-fetched page.
+		writeProjectsPage(w, []gitlab.Project{{ID: 1, Name: "p1"}}, "1")
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	done := make(chan struct{})
+	var err error
+	go func() {
+		_, err = client.ListProjects(context.Background())
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		if err == nil {
+			t.Fatal("ListProjects() expected an error for non-advancing pagination, got nil")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ListProjects() did not terminate on non-advancing pagination")
 	}
 }
 

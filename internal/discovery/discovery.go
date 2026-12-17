@@ -21,13 +21,14 @@ import (
 // out, consistent with distinguishing facts, unknowns and failures.
 func Run(ctx context.Context, client *gitlab.Client, instanceURL string, collectedAt time.Time) inventory.Document {
 	projects, err := client.ListProjects(ctx)
-	if err != nil {
-		return inventory.NewDocument("gitlab", instanceURL, collectedAt, nil, []string{describeError(err)})
-	}
 
 	repos := make([]inventory.Repository, len(projects))
 	for i, p := range projects {
 		repos[i] = mapRepository(p)
+	}
+
+	if err != nil {
+		return inventory.NewDocument("gitlab", instanceURL, collectedAt, repos, []string{describeError(err)})
 	}
 
 	return inventory.NewDocument("gitlab", instanceURL, collectedAt, repos, nil)

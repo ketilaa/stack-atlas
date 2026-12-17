@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -31,36 +32,63 @@ const defaultPerPage = 100
 
 // Client is a read-only GitLab API client.
 type Client struct {
-	baseURL    string
-	token      string
-	httpClient *http.Client
+	baseURL     string
+	token       string
+	allProjects bool
+	httpClient  *http.Client
 }
 
 // NewClient builds a Client for the given GitLab instance base URL
 // (e.g. "https://gitlab.example.com") using the provided personal access
 // token. The token is only ever sent as the PRIVATE-TOKEN header on
 // requests to baseURL.
-func NewClient(baseURL, token string) *Client {
+//
+// By default, ListProjects only returns projects the token owner is a
+// member of. Passing allProjects=true widens that to every project
+// visible to the token (including public/internal-visibility projects
+// the owner was never explicitly added to).
+func NewClient(baseURL, token string, allProjects bool) *Client {
 	return &Client{
-		baseURL: baseURL,
-		token:   token,
+		baseURL:     baseURL,
+		token:       token,
+		allProjects: allProjects,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
+			// Never follow redirects: Go's default client only strips
+			// Authorization/Cookie headers on a cross-host redirect, not
+			// our custom PRIVATE-TOKEN header, which would otherwise risk
+			// sending the access token to an unintended host. The GitLab
+			// API has no legitimate reason to redirect this endpoint, so
+			// a 3xx response is surfaced as an APIError instead.
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 }
 
-// ListProjects returns every project visible to the authenticated identity
-// (GET /api/v4/projects?membership=true), transparently following
-// pagination via the X-Next-Page response header.
+// ListProjects returns the projects visible to the authenticated identity
+// (GET /api/v4/projects), scoped to membership unless the Client was
+// constructed with allProjects=true, transparently following pagination
+// via the X-Next-Page response header.
+//
+// If a page fails, the projects already gathered from prior pages are
+// still returned alongside the error, so a partial failure does not
+// discard evidence that was already successfully collected.
 func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
 	var all []Project
 	page := 1
+	visited := map[int]bool{}
 
 	for {
+		if visited[page] {
+			return all, fmt.Errorf("gitlab: pagination did not advance past page %d; aborting", page)
+		}
+		visited[page] = true
+
 		projects, nextPage, err := c.listProjectsPage(ctx, page)
 		if err != nil {
-			return nil, err
+			return all, err
 		}
 		all = append(all, projects...)
 
@@ -78,7 +106,10 @@ func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
 }
 
 func (c *Client) listProjectsPage(ctx context.Context, page int) ([]Project, string, error) {
-	url := fmt.Sprintf("%s/api/v4/projects?membership=true&per_page=%d&page=%d", c.baseURL, defaultPerPage, page)
+	url := fmt.Sprintf("%s/api/v4/projects?per_page=%d&page=%d", c.baseURL, defaultPerPage, page)
+	if !c.allProjects {
+		url += "&membership=true"
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -116,33 +147,8 @@ func redactError(err error, token string) error {
 		return err
 	}
 	msg := err.Error()
-	redacted := redact(msg, token)
-	if redacted == msg {
+	if !strings.Contains(msg, token) {
 		return err
 	}
-	return errors.New(redacted)
-}
-
-func redact(s, secret string) string {
-	if secret == "" {
-		return s
-	}
-	result := ""
-	for {
-		idx := indexOf(s, secret)
-		if idx < 0 {
-			return result + s
-		}
-		result += s[:idx] + "[REDACTED]"
-		s = s[idx+len(secret):]
-	}
-}
-
-func indexOf(haystack, needle string) int {
-	for i := 0; i+len(needle) <= len(haystack); i++ {
-		if haystack[i:i+len(needle)] == needle {
-			return i
-		}
-	}
-	return -1
+	return errors.New(strings.ReplaceAll(msg, token, "[REDACTED]"))
 }

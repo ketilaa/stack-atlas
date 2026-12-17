@@ -5,8 +5,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -20,12 +22,16 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stderr))
 }
 
-func run(args []string, stderr *os.File) int {
+func run(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("stack-atlas", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	output := fs.String("output", "inventory.json", "path to write the JSON inventory to")
 	fs.StringVar(output, "o", *output, "shorthand for -output")
+	allProjects := fs.Bool("all-projects", false, "include every project visible to the token, not just ones you are a member of")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 
@@ -35,7 +41,7 @@ func run(args []string, stderr *os.File) int {
 		return 2
 	}
 
-	client := gitlab.NewClient(cfg.GitLabURL, cfg.GitLabToken)
+	client := gitlab.NewClient(cfg.GitLabURL, cfg.GitLabToken, *allProjects)
 	doc := discovery.Run(context.Background(), client, cfg.GitLabURL, time.Now())
 
 	if err := writeDocument(cfg.OutputPath, doc); err != nil {

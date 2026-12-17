@@ -5,6 +5,7 @@ package inventory
 
 import (
 	"sort"
+	"strconv"
 	"time"
 )
 
@@ -83,24 +84,10 @@ func NewDocument(provider, instanceURL string, collectedAt time.Time, repos []Re
 // numeric (the common case for GitLab's integer project IDs), falling
 // back to a lexicographic comparison otherwise.
 func providerIDLess(a, b string) bool {
-	an, aok := parseUint(a)
-	bn, bok := parseUint(b)
-	if aok && bok {
+	an, aerr := strconv.ParseUint(a, 10, 64)
+	bn, berr := strconv.ParseUint(b, 10, 64)
+	if aerr == nil && berr == nil {
 		return an < bn
 	}
 	return a < b
-}
-
-func parseUint(s string) (uint64, bool) {
-	if s == "" {
-		return 0, false
-	}
-	var n uint64
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return 0, false
-		}
-		n = n*10 + uint64(r-'0')
-	}
-	return n, true
 }

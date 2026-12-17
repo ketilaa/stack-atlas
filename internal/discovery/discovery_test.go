@@ -24,7 +24,7 @@ func TestRun_SuccessfulDiscovery(t *testing.T) {
 	})
 	defer server.Close()
 
-	client := gitlab.NewClient(server.URL, testToken)
+	client := gitlab.NewClient(server.URL, testToken, false)
 	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
 
 	if doc.Status != inventory.StatusSuccess {
@@ -59,7 +59,7 @@ func TestRun_EmptyRepositoryList(t *testing.T) {
 	server := newGitLabStub(t, nil)
 	defer server.Close()
 
-	client := gitlab.NewClient(server.URL, testToken)
+	client := gitlab.NewClient(server.URL, testToken, false)
 	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
 
 	if doc.Status != inventory.StatusSuccess {
@@ -76,7 +76,7 @@ func TestRun_AuthenticationFailureProducesFailedStatusWithoutLeakingToken(t *tes
 	}))
 	defer server.Close()
 
-	client := gitlab.NewClient(server.URL, testToken)
+	client := gitlab.NewClient(server.URL, testToken, false)
 	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
 
 	if doc.Status != inventory.StatusFailed {
@@ -95,13 +95,42 @@ func TestRun_AuthenticationFailureProducesFailedStatusWithoutLeakingToken(t *tes
 	}
 }
 
+func TestRun_PreservesPartialResultsOnLaterPageFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "2" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("X-Next-Page", "2")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha"},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	if doc.Status != inventory.StatusFailed {
+		t.Fatalf("Status = %q, want failed", doc.Status)
+	}
+	if len(doc.Errors) != 1 {
+		t.Fatalf("got %d errors, want 1", len(doc.Errors))
+	}
+	if len(doc.Repositories) != 1 || doc.Repositories[0].Name != "alpha" {
+		t.Errorf("Repositories = %+v, want the page-1 result preserved despite the page-2 failure", doc.Repositories)
+	}
+}
+
 func TestRun_ServerErrorProducesFailedStatus(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer server.Close()
 
-	client := gitlab.NewClient(server.URL, testToken)
+	client := gitlab.NewClient(server.URL, testToken, false)
 	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
 
 	if doc.Status != inventory.StatusFailed {

@@ -27,8 +27,9 @@ reproducible, and traceable to source.
 
 - Connects to a GitLab instance (self-hosted or GitLab.com) via its REST
   API.
-- Discovers all repositories (projects) accessible to the authenticated
-  identity, following pagination.
+- Discovers repositories (projects) the token owner is a member of, by
+  default, following pagination; `-all-projects` widens this to every
+  project visible to the token (see [Configuration](#configuration)).
 - Collects a minimal metadata set per repository: provider ID, name,
   full path/namespace, default branch, web URL, archived status, and last
   activity timestamp.
@@ -97,10 +98,14 @@ configuration file — all configuration is flag/environment based.
 | GitLab base URL     | `STACK_ATLAS_GITLAB_URL` env var     | yes      | e.g. `https://gitlab.example.com`. Trailing slash is trimmed automatically. |
 | GitLab access token | `STACK_ATLAS_GITLAB_TOKEN` env var   | yes      | Never pass this as a flag — flags can leak into shell history and process listings. |
 | Output path         | `-output` / `-o` flag                | no       | Defaults to `inventory.json`.                       |
+| Discovery scope      | `-all-projects` flag                | no       | By default, only projects you are a member of are discovered. Pass this flag to also include public/internal-visibility projects you can see but were never added to. |
 
 The token is only ever sent as the `PRIVATE-TOKEN` header on requests to
 the configured GitLab base URL. It is never written to the output file,
 never included in log output, and never included in error messages.
+Stack Atlas also never follows HTTP redirects on API requests, so a
+misconfigured or compromised redirect can't cause the token to be sent to
+an unintended host.
 
 ### Self-hosted instances and TLS
 
@@ -134,9 +139,11 @@ export STACK_ATLAS_GITLAB_TOKEN="glpat-xxxxxxxxxxxxxxxxxxxx"
 ```
 
 On success, this prints a one-line summary to stderr and writes the
-inventory to `inventory.json`. Exit code is `0` on success, `1` if
-collection failed (see the written file's `errors` field for why), and
-`2` for a configuration problem (nothing is written in that case).
+inventory to `inventory.json`. Exit code is `0` on success (including
+`-h`/`-help`), `1` if collection failed (see the written file's `errors`
+field for why), and `2` for anything that prevented a run — invalid
+flags, invalid configuration, or a failure to write the output file (no
+inventory file is written in that case).
 
 ## Example JSON output
 
