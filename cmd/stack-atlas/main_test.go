@@ -137,6 +137,36 @@ func TestRun_SummaryMentionsEcosystemDetectionErrorCount(t *testing.T) {
 	}
 }
 
+func TestRun_SummaryMentionsDockerfileAnalysisErrorCount(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusInternalServerError)
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":"a","name":"Dockerfile","type":"blob","path":"Dockerfile"}]`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":1,"name":"demo","path_with_namespace":"group/demo","default_branch":"main"}]`))
+		}
+	}))
+	defer server.Close()
+
+	t.Setenv("STACK_ATLAS_GITLAB_URL", server.URL)
+	t.Setenv("STACK_ATLAS_GITLAB_TOKEN", "test-token")
+
+	outPath := filepath.Join(t.TempDir(), "inventory.json")
+	var buf bytes.Buffer
+	code := run([]string{"-o", outPath}, &buf)
+	if code != 0 {
+		t.Fatalf("run() = %d, want 0 (a per-repo Dockerfile-analysis error must not fail the run; stderr: %s)", code, buf.String())
+	}
+	if !strings.Contains(buf.String(), "1 with dockerfile analysis errors") {
+		t.Errorf("stderr = %q, want it to mention the dockerfile-analysis-error count", buf.String())
+	}
+}
+
 func TestRun_FailedRunSummaryAlsoMentionsStructureErrorCount(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

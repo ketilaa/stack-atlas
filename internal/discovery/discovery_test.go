@@ -372,8 +372,15 @@ func TestRun_FallsBackOneLevelWhenRootHasNoEvidence(t *testing.T) {
 	if len(eco) != 1 || eco[0].Name != "go" || eco[0].Evidence[0] != "backend/go.mod" {
 		t.Fatalf("Ecosystems = %+v, want a single go ecosystem evidenced by backend/go.mod", eco)
 	}
-	if got := calls.count(); got != 2 {
-		t.Errorf("tree endpoint called %d times, want exactly 2 (root + backend)", got)
+	// root (1) + ecosystem detector's own fallback walk into backend (1)
+	// + the Dockerfile detector's own, independent fallback walk into
+	// backend again (1), since root has no Dockerfile either in this
+	// fixture. Each detector walks independently - this redundancy for
+	// repos lacking both kinds of evidence is an accepted, documented
+	// cost of keeping the two detectors decoupled rather than merging
+	// them into one combined walk.
+	if got := calls.count(); got != 3 {
+		t.Errorf("tree endpoint called %d times, want exactly 3 (root + backend, visited once per detector)", got)
 	}
 }
 
@@ -410,8 +417,12 @@ func TestRun_FallsBackTwoLevelsWhenNeeded(t *testing.T) {
 	if len(eco) != 1 || eco[0].Name != "jvm" || eco[0].Evidence[0] != "backend/src/pom.xml" {
 		t.Fatalf("Ecosystems = %+v, want a single jvm ecosystem evidenced by backend/src/pom.xml", eco)
 	}
-	if got := calls.count(); got != 3 {
-		t.Errorf("tree endpoint called %d times, want exactly 3 (root, backend, backend/src)", got)
+	// root (1) + ecosystem detector's walk into backend/backend-src (2)
+	// + the Dockerfile detector's own, independent walk into the same
+	// two directories (2), since root has no Dockerfile either. See the
+	// comment in TestRun_FallsBackOneLevelWhenRootHasNoEvidence.
+	if got := calls.count(); got != 5 {
+		t.Errorf("tree endpoint called %d times, want exactly 5 (root, backend, backend/src - each subdirectory visited once per detector)", got)
 	}
 }
 
@@ -664,6 +675,353 @@ func TestRun_EcosystemFallbackSkipsVendorAndNodeModulesDirectories(t *testing.T)
 	}
 	if repo.EcosystemDetectionError != "" {
 		t.Errorf("EcosystemDetectionError = %q, want empty - app/ was fully explored with no evidence, confirmed empty", repo.EcosystemDetectionError)
+	}
+}
+
+func TestRun_ParsesDockerfileAtRoot(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			if got := r.URL.Query().Get("ref"); got != "main" {
+				t.Errorf("ref query param = %q, want main", got)
+			}
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("FROM golang:1.25 AS builder\nEXPOSE 8080\n"))
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":"a","name":"Dockerfile","type":"blob","path":"Dockerfile"}]`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.Dockerfiles) != 1 {
+		t.Fatalf("got %d dockerfiles, want 1", len(repo.Dockerfiles))
+	}
+	df := repo.Dockerfiles[0]
+	if df.Path != "Dockerfile" {
+		t.Errorf("Path = %q, want Dockerfile", df.Path)
+	}
+	if len(df.Stages) != 1 || df.Stages[0].Name != "builder" || df.Stages[0].BaseImage != "golang:1.25" {
+		t.Errorf("Stages = %+v, want a single builder/golang:1.25 stage", df.Stages)
+	}
+	if len(df.ExposedPorts) != 1 || df.ExposedPorts[0] != "8080" {
+		t.Errorf("ExposedPorts = %v, want [8080]", df.ExposedPorts)
+	}
+	if repo.DockerfileAnalysisError != "" {
+		t.Errorf("DockerfileAnalysisError = %q, want empty", repo.DockerfileAnalysisError)
+	}
+}
+
+func TestRun_NoDockerfileReportsEmptyWithoutError(t *testing.T) {
+	server := newGitLabStub(t, []gitlabProjectJSON{
+		{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+	})
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.Dockerfiles) != 0 {
+		t.Errorf("Dockerfiles = %+v, want empty", repo.Dockerfiles)
+	}
+	if repo.DockerfileAnalysisError != "" {
+		t.Errorf("DockerfileAnalysisError = %q, want empty - genuinely no Dockerfile-named file at root", repo.DockerfileAnalysisError)
+	}
+}
+
+func TestRun_DockerfileFallsBackOneLevelWhenRootHasNone(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("FROM node:20\n"))
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"backend","type":"tree","path":"backend"}]`))
+			case "backend":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"b","name":"Dockerfile","type":"blob","path":"backend/Dockerfile"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.Dockerfiles) != 1 || repo.Dockerfiles[0].Path != "backend/Dockerfile" {
+		t.Fatalf("Dockerfiles = %+v, want a single backend/Dockerfile entry", repo.Dockerfiles)
+	}
+	if repo.DockerfileAnalysisError != "" {
+		t.Errorf("DockerfileAnalysisError = %q, want empty", repo.DockerfileAnalysisError)
+	}
+}
+
+func TestRun_DockerfileFallsBackTwoLevelsWhenNeeded(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("FROM nginx:1.27\n"))
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"backend","type":"tree","path":"backend"}]`))
+			case "backend":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"b","name":"docker","type":"tree","path":"backend/docker"}]`))
+			case "backend/docker":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"c","name":"Dockerfile","type":"blob","path":"backend/docker/Dockerfile"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.Dockerfiles) != 1 || repo.Dockerfiles[0].Path != "backend/docker/Dockerfile" {
+		t.Fatalf("Dockerfiles = %+v, want a single backend/docker/Dockerfile entry", repo.Dockerfiles)
+	}
+}
+
+func TestRun_DockerfileFallbackNoneFoundAnywhereReportsEmptyWithoutError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"docs","type":"tree","path":"docs"}]`))
+			default:
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"b","name":"README.md","type":"blob","path":"docs/README.md"}]`))
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.Dockerfiles) != 0 {
+		t.Errorf("Dockerfiles = %+v, want empty", repo.Dockerfiles)
+	}
+	if repo.DockerfileAnalysisError != "" {
+		t.Errorf("DockerfileAnalysisError = %q, want empty - genuinely confirmed no Dockerfile anywhere reachable", repo.DockerfileAnalysisError)
+	}
+}
+
+func TestRun_MatchesDockerfileSuffixVariant(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("FROM node:20\n"))
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":"a","name":"Dockerfile.dev","type":"blob","path":"Dockerfile.dev"}]`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.Dockerfiles) != 1 || repo.Dockerfiles[0].Path != "Dockerfile.dev" {
+		t.Fatalf("Dockerfiles = %+v, want a single Dockerfile.dev entry", repo.Dockerfiles)
+	}
+}
+
+func TestRun_MultipleDockerfilesAggregated(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/Dockerfile/raw"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("FROM golang:1.25\n"))
+		case strings.Contains(r.URL.Path, "/Dockerfile.ci/raw"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("FROM golang:1.25-alpine\n"))
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":"a","name":"Dockerfile","type":"blob","path":"Dockerfile"},{"id":"b","name":"Dockerfile.ci","type":"blob","path":"Dockerfile.ci"}]`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.Dockerfiles) != 2 {
+		t.Fatalf("got %d dockerfiles, want 2", len(repo.Dockerfiles))
+	}
+}
+
+func TestRun_DockerfileFetchFailureRecordedWithoutFailingRun(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusInternalServerError)
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":"a","name":"Dockerfile","type":"blob","path":"Dockerfile"}]`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	if doc.Status != inventory.StatusSuccess {
+		t.Fatalf("Status = %q, want success - a single repo's Dockerfile-fetch failure must not fail the whole run", doc.Status)
+	}
+	repo := doc.Repositories[0]
+	if len(repo.Dockerfiles) != 0 {
+		t.Errorf("Dockerfiles = %+v, want empty on failure", repo.Dockerfiles)
+	}
+	if repo.DockerfileAnalysisError == "" {
+		t.Error("DockerfileAnalysisError is empty, want a recorded failure")
+	}
+}
+
+func TestRun_DockerfileAnalysisSkippedWhenStructureFetchFailed(t *testing.T) {
+	dockerfileRequested := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/repository/files/") {
+			dockerfileRequested = true
+		}
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if dockerfileRequested {
+		t.Error("a Dockerfile fetch was attempted despite the structure fetch itself having already failed")
+	}
+	if repo.DockerfileAnalysisError != repo.StructureError {
+		t.Errorf("DockerfileAnalysisError = %q, want it to match StructureError (%q) - same root cause", repo.DockerfileAnalysisError, repo.StructureError)
+	}
+}
+
+func TestRun_DockerfileAnalysisStopsOnAuthFailureAndShortCircuitsLaterRepos(t *testing.T) {
+	treeCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusUnauthorized)
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			treeCalls++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":"a","name":"Dockerfile","type":"blob","path":"Dockerfile"}]`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+				{ID: 2, Name: "beta", PathWithNamespace: "team/beta", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	if doc.Status != inventory.StatusSuccess {
+		t.Fatalf("Status = %q, want success - project listing itself succeeded", doc.Status)
+	}
+	for _, r := range doc.Repositories {
+		if r.DockerfileAnalysisError == "" {
+			t.Errorf("repository %q: DockerfileAnalysisError is empty, want the auth failure recorded", r.Name)
+		}
+	}
+	// Repo 1's structure fetch succeeds, but its Dockerfile fetch 401s -
+	// an authentication failure is systemic (same token, every call), so
+	// it must also short-circuit repo 2 entirely, including repo 2's own
+	// structure fetch, not just its Dockerfile analysis.
+	if doc.Repositories[0].StructureError != "" {
+		t.Errorf("repo 1 StructureError = %q, want empty - only its Dockerfile fetch failed on auth", doc.Repositories[0].StructureError)
+	}
+	if doc.Repositories[1].StructureError == "" {
+		t.Error("repo 2 StructureError is empty, want the auth failure recorded - the systemic failure from repo 1 must short-circuit repo 2's structure fetch too")
+	}
+	if treeCalls != 1 {
+		t.Errorf("tree endpoint called %d times, want exactly 1 (repo 1's structure fetch only - repo 2 is short-circuited entirely)", treeCalls)
 	}
 }
 

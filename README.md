@@ -44,17 +44,23 @@ reproducible, and traceable to source.
   evidence is found — see `docs/SCHEMA.md`'s "Ecosystem detection"
   section for exactly how facts/unknowns/failures are distinguished
   here.
+- Parses Dockerfiles for build stages (base images, `AS` stage names)
+  and exposed ports. Same root-first, bounded-fallback-search pattern
+  as ecosystem detection, searched independently — see
+  `docs/SCHEMA.md`'s "Dockerfile analysis" section.
 - Writes a versioned, structured JSON inventory (see `docs/SCHEMA.md`).
 - Reports collection failures (authentication, network, API errors)
   clearly, without ever logging, printing, or writing the access token.
-  A single repository's structure-fetch or ecosystem-detection failure
-  is recorded on that repository only and never fails the whole run.
+  A single repository's structure-fetch, ecosystem-detection, or
+  Dockerfile-analysis failure is recorded on that repository only and
+  never fails the whole run.
 
-**Not yet implemented:** cloning or reading repository file *contents*,
-unbounded/generic recursive structure discovery, Docker/Kubernetes/Helm
-analysis, CI/CD parsing, dependency extraction, cross-repository
-relationships, security indicators, AI-assisted analysis, and any Git
-provider other than GitLab. See `docs/ROADMAP.md`.
+**Not yet implemented:** cloning or reading repository file *contents*
+beyond Dockerfiles, unbounded/generic recursive structure discovery,
+Kubernetes/Helm manifest analysis, CI/CD parsing, dependency
+extraction, cross-repository relationships, security indicators,
+AI-assisted analysis, and any Git provider other than GitLab. See
+`docs/ROADMAP.md`.
 
 ## Prerequisites
 
@@ -184,6 +190,16 @@ inventory file is written in that case).
       ],
       "ecosystems": [
         { "name": "go", "evidence": ["go.mod"] }
+      ],
+      "dockerfiles": [
+        {
+          "path": "Dockerfile",
+          "stages": [
+            { "name": "builder", "base_image": "golang:1.25-alpine" },
+            { "base_image": "alpine:3.20" }
+          ],
+          "exposed_ports": ["8080"]
+        }
       ]
     }
   ]
@@ -215,23 +231,33 @@ statically import, which Go's result cache can get wrong otherwise (see
   only structure (names/paths/types) and ecosystem markers' presence
   are discovered, never a marker file's actual contents.
 - Structure discovery itself (`top_level_entries`) is top-level only,
-  not recursive. Ecosystem detection can look deeper than that (an
-  adaptive, bounded fallback search), but only as far as it needs to
-  find evidence — it stops as soon as it does, so it won't necessarily
-  find every component in a repo with multiple ones at different
-  depths.
-- Structure and ecosystem-detection fetches run one repository at a
-  time, sequentially — on an instance with hundreds of repositories,
-  total run time scales with repository count. Not optimized yet since
-  it hasn't been shown to be a real bottleneck; a bulk/concurrent fetch
-  is a candidate if it becomes one.
+  not recursive. Ecosystem detection and Dockerfile discovery can each
+  look deeper than that (an adaptive, bounded fallback search), but
+  only as far as they need to find evidence — each stops as soon as it
+  does, so a repo with multiple components at different depths won't
+  necessarily have all of them detected.
+- Ecosystem detection's and Dockerfile discovery's fallback searches
+  are independent of each other — for a repository with no evidence at
+  the root for either, both end up walking the same subdirectories
+  separately rather than sharing one combined walk. Accepted for now
+  as the cost of keeping the two decoupled; worth revisiting if a third
+  detector needing the same pattern shows up.
+- Structure, ecosystem-detection, and Dockerfile fetches all run one
+  repository at a time, sequentially — on an instance with hundreds of
+  repositories, total run time scales with repository count. Not
+  optimized yet since it hasn't been shown to be a real bottleneck; a
+  bulk/concurrent fetch is a candidate if it becomes one.
 - Ecosystem detection is filename-based presence detection only (does a
   known marker file exist), not content parsing — no dependency
   extraction from `go.mod`/`package.json`/etc. yet, and Maven/Gradle
   markers are reported as `"jvm"` rather than distinguishing Java from
   Kotlin, which a filename alone can't do.
-- No scanning of containers, Kubernetes manifests,
-  CI/CD, dependencies, or security indicators yet.
+- Dockerfile parsing is a line-based scan, not a full parser:
+  multi-line (backslash-continued) `FROM`/`EXPOSE` instructions aren't
+  handled, and build-arg substitution (e.g. `FROM $BASE_IMAGE`) is
+  captured literally rather than resolved.
+- No scanning of Kubernetes manifests, CI/CD, dependencies, or security
+  indicators yet.
 - Only one Git provider's worth of behavior exists today, so the
   provider/inventory separation is informed by a single example and may
   need to flex once a second provider or scanner is added.

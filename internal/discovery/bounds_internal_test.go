@@ -11,15 +11,18 @@ import (
 	"github.com/ketilaa/stack-atlas/internal/provider/gitlab"
 )
 
-// Internal (white-box) test so it can reference maxEcosystemSearchDirs
-// directly rather than duplicating its value.
-func TestDetectEcosystemsDeeper_BoundExhaustedReportsUnknown(t *testing.T) {
+// Internal (white-box) test so it can reference maxSearchDirs directly
+// rather than duplicating its value. Targets walkSubdirectories itself
+// - the shared primitive both detectEcosystemsDeeper and
+// dockerfileCandidatesDeeper are built on - rather than testing the
+// same bound-exhaustion behavior twice, once per detector.
+func TestWalkSubdirectories_BoundExhaustedReportsIncomplete(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		dir := r.URL.Query().Get("path")
 		// Every subdirectory contains exactly one more subdirectory and
-		// no ecosystem evidence, so the walk never finds anything and
+		// never satisfies `found`, so the walk never finds anything and
 		// must exhaust the search bound rather than the queue.
 		fmt.Fprintf(w, `[{"id":"a","name":"next","type":"tree","path":"%s/next"}]`, dir)
 	}))
@@ -32,16 +35,18 @@ func TestDetectEcosystemsDeeper_BoundExhaustedReportsUnknown(t *testing.T) {
 	// queue is guaranteed to still have unexplored entries left when the
 	// walk stops.
 	var rootEntries []inventory.Entry
-	for i := 0; i < maxEcosystemSearchDirs+5; i++ {
+	for i := 0; i < maxSearchDirs+5; i++ {
 		name := fmt.Sprintf("dir%d", i)
 		rootEntries = append(rootEntries, inventory.Entry{Name: name, Path: name, Type: "directory"})
 	}
 
-	ecosystems, err := detectEcosystemsDeeper(context.Background(), client, p, rootEntries)
+	entries, err := walkSubdirectories(context.Background(), client, p, rootEntries, func([]inventory.Entry) bool {
+		return false // never satisfied - forces exhausting the bound
+	})
 	if err == nil {
-		t.Fatal("detectEcosystemsDeeper() expected an error when the search bound is exhausted with directories still unexplored, got nil")
+		t.Fatal("walkSubdirectories() expected an error when the search bound is exhausted with directories still unexplored, got nil")
 	}
-	if ecosystems != nil {
-		t.Errorf("ecosystems = %+v, want nil alongside the error", ecosystems)
+	if entries != nil {
+		t.Errorf("entries = %+v, want nil alongside the error", entries)
 	}
 }

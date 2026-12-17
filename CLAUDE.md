@@ -35,10 +35,11 @@ obvious from reading any single file.
 - `internal/inventory` — the versioned, provider-agnostic output
   schema. Never imports a provider package.
 - `internal/detect` — pure logic deriving facts (currently: ecosystem
-  detection) from already-fetched `internal/inventory` data. No I/O of
-  its own, and never imports a provider package — if a detector needs
-  more evidence than it was given, that's `internal/discovery`'s job to
-  go fetch, not this package's.
+  detection, Dockerfile parsing) from already-fetched data (structure
+  entries, raw file bytes). No I/O of its own, and never imports a
+  provider package — if a detector needs more evidence than it was
+  given, that's `internal/discovery`'s job to go fetch, not this
+  package's.
 - `internal/discovery` — the only package allowed to import both a
   provider package and `internal/inventory`; it's where the mapping
   from provider-specific to generic happens, and where any extra I/O

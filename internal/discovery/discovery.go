@@ -9,6 +9,7 @@ import (
 	"errors"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ketilaa/stack-atlas/internal/detect"
@@ -17,7 +18,7 @@ import (
 )
 
 // skippedDirectoryNames excludes well-known dependency-vendoring
-// directories from the ecosystem-detection fallback walk. Without this,
+// directories from every fallback subdirectory walk. Without this,
 // a vendored dependency's own manifest (e.g. a Go tool vendored under
 // vendor/ with its own go.mod) can produce a false-positive ecosystem
 // for a repository that isn't actually written in that ecosystem at
@@ -28,15 +29,17 @@ var skippedDirectoryNames = map[string]bool{
 	"node_modules": true,
 }
 
-// maxEcosystemSearchDirs bounds the fallback subdirectory walk (see
-// detectEcosystemsDeeper) so a pathologically wide/deep repository can't
-// turn ecosystem detection into the unbounded "generic deep structure
-// discovery" increment that was deliberately not built. It's generous
-// relative to any real repository observed so far (which had at most
-// dozens of top-level entries) - this is an internal safety valve, not
-// a tunable knob, since the right amount of searching depends on
-// finding evidence, not on a fixed number chosen in advance.
-const maxEcosystemSearchDirs = 200
+// maxSearchDirs bounds every fallback subdirectory walk (see
+// walkSubdirectories) so a pathologically wide/deep repository can't
+// turn detection into the unbounded "generic deep structure discovery"
+// increment that was deliberately not built. It's generous relative to
+// any real repository observed so far (which had at most dozens of
+// top-level entries) - this is an internal safety valve, not a tunable
+// knob, since the right amount of searching depends on finding
+// evidence, not on a fixed number chosen in advance. Each detector
+// (ecosystems, Dockerfiles) gets its own independent budget rather than
+// sharing one, so one detector's search can't starve another's.
+const maxSearchDirs = 200
 
 // Run discovers repositories from the given GitLab client and assembles a
 // versioned inventory Document. It never returns an error itself: any
@@ -45,12 +48,11 @@ const maxEcosystemSearchDirs = 200
 // out, consistent with distinguishing facts, unknowns and failures.
 //
 // For each discovered repository, Run also fetches its top-level
-// repository structure and, from it, detects build-system/language
-// ecosystems (Repository.Ecosystems). A single repository's structure-
-// fetch or ecosystem-detection failure is recorded on that repository
-// only (Repository.StructureError / EcosystemDetectionError) and never
-// fails the overall run - the rest of an otherwise-successful discovery
-// is still useful evidence.
+// repository structure, detects build-system/language ecosystems
+// (Repository.Ecosystems), and parses any Dockerfiles found at the
+// repository root (Repository.Dockerfiles). A single repository's
+// failure in any of these never fails the overall run - the rest of an
+// otherwise-successful discovery is still useful evidence.
 func Run(ctx context.Context, client *gitlab.Client, instanceURL string, collectedAt time.Time) inventory.Document {
 	projects, err := client.ListProjects(ctx)
 
@@ -63,32 +65,7 @@ func Run(ctx context.Context, client *gitlab.Client, instanceURL string, collect
 	// round-trip once per repository.
 	authFailed := false
 	for i, p := range projects {
-		repos[i] = mapRepository(p)
-
-		structureOK := false
-		if authFailed {
-			repos[i].TopLevelEntries = []inventory.Entry{}
-			repos[i].StructureError = describeError(gitlab.ErrAuthentication)
-		} else {
-			entries, structErr := fetchStructure(ctx, client, p)
-			repos[i].TopLevelEntries = entries
-			if structErr != nil {
-				repos[i].StructureError = describeError(structErr)
-				if errors.Is(structErr, gitlab.ErrAuthentication) {
-					authFailed = true
-				}
-			} else {
-				structureOK = true
-			}
-		}
-
-		var ecoAuthFailed bool
-		repos[i].Ecosystems, repos[i].EcosystemDetectionError, ecoAuthFailed = detectRepositoryEcosystems(
-			ctx, client, p, repos[i].TopLevelEntries, repos[i].StructureError, structureOK, authFailed,
-		)
-		if ecoAuthFailed {
-			authFailed = true
-		}
+		repos[i], authFailed = processRepository(ctx, client, p, authFailed)
 	}
 
 	if err != nil {
@@ -96,6 +73,50 @@ func Run(ctx context.Context, client *gitlab.Client, instanceURL string, collect
 	}
 
 	return inventory.NewDocument("gitlab", instanceURL, collectedAt, repos, nil)
+}
+
+// processRepository runs every per-repository phase (structure fetch,
+// ecosystem detection, Dockerfile analysis) for p, propagating a
+// systemic authentication failure across phases and back to the caller
+// so later repositories (and later phases of this one) stop attempting
+// further calls with a token already known to be rejected.
+func processRepository(ctx context.Context, client *gitlab.Client, p gitlab.Project, authFailed bool) (inventory.Repository, bool) {
+	repo := mapRepository(p)
+
+	structureOK := false
+	if authFailed {
+		repo.TopLevelEntries = []inventory.Entry{}
+		repo.StructureError = describeError(gitlab.ErrAuthentication)
+	} else {
+		entries, structErr := fetchStructure(ctx, client, p)
+		repo.TopLevelEntries = entries
+		if structErr != nil {
+			repo.StructureError = describeError(structErr)
+			if errors.Is(structErr, gitlab.ErrAuthentication) {
+				authFailed = true
+			}
+		} else {
+			structureOK = true
+		}
+	}
+
+	var ecoAuthFailed bool
+	repo.Ecosystems, repo.EcosystemDetectionError, ecoAuthFailed = detectRepositoryEcosystems(
+		ctx, client, p, repo.TopLevelEntries, repo.StructureError, structureOK, authFailed,
+	)
+	if ecoAuthFailed {
+		authFailed = true
+	}
+
+	var dockerAuthFailed bool
+	repo.Dockerfiles, repo.DockerfileAnalysisError, dockerAuthFailed = analyzeDockerfiles(
+		ctx, client, p, repo.TopLevelEntries, repo.StructureError, structureOK, authFailed,
+	)
+	if dockerAuthFailed {
+		authFailed = true
+	}
+
+	return repo, authFailed
 }
 
 // detectRepositoryEcosystems detects ecosystems for one repository,
@@ -139,24 +160,52 @@ func detectRepositoryEcosystems(
 	return []inventory.Ecosystem{}, "", false
 }
 
-// detectEcosystemsDeeper performs an adaptive, breadth-first walk of p's
-// subdirectories (starting from rootEntries' directories, visited in a
-// deterministic sorted order - see directoryPaths), stopping as soon as
-// any ecosystem evidence is found or there's nothing left to explore,
-// bounded by maxEcosystemSearchDirs total directory fetches. A single
-// subdirectory's fetch failure (other than authentication) is skipped
-// rather than aborting the whole walk, since evidence elsewhere is
-// still valuable. The walk is reported as incomplete - evidence unknown,
-// not confirmed absent - if either a fetch failed along the way, or the
-// search bound was reached while directories were still left
-// unexplored; either way, this search never finished, so "found
-// nothing" would be a false confidence it didn't earn.
+// detectEcosystemsDeeper walks p's subdirectories (see walkSubdirectories)
+// looking for ecosystem evidence, stopping as soon as any directory's
+// entries yield one.
 func detectEcosystemsDeeper(ctx context.Context, client *gitlab.Client, p gitlab.Project, rootEntries []inventory.Entry) ([]inventory.Ecosystem, error) {
+	entries, err := walkSubdirectories(ctx, client, p, rootEntries, func(entries []inventory.Entry) bool {
+		return len(detect.DetectEcosystems(entries)) > 0
+	})
+	if err != nil {
+		if errors.Is(err, gitlab.ErrAuthentication) {
+			return nil, err
+		}
+		return nil, errors.New("gitlab: ecosystem evidence search could not be completed for one or more subdirectories")
+	}
+	if entries == nil {
+		return nil, nil
+	}
+	return detect.DetectEcosystems(entries), nil
+}
+
+// walkSubdirectories performs an adaptive, breadth-first walk of p's
+// subdirectories (starting from rootEntries' directories, visited in a
+// deterministic sorted order - see directoryPaths), calling found at
+// each directory's entries and stopping as soon as it reports true or
+// there's nothing left to explore, bounded by maxSearchDirs total
+// directory fetches. On a match, it returns that directory's entries so
+// the caller can extract whatever evidence it was looking for.
+//
+// A single subdirectory's fetch failure (other than authentication) is
+// skipped rather than aborting the whole walk, since evidence elsewhere
+// is still valuable. The walk returns errIncompleteSearch - evidence
+// unknown, not confirmed absent - if either a fetch failed along the
+// way, or the search bound was reached while directories were still
+// left unexplored; either way, this search never finished, so "found
+// nothing" would be a false confidence it didn't earn.
+func walkSubdirectories(
+	ctx context.Context,
+	client *gitlab.Client,
+	p gitlab.Project,
+	rootEntries []inventory.Entry,
+	found func(entries []inventory.Entry) bool,
+) ([]inventory.Entry, error) {
 	queue := directoryPaths(rootEntries)
 	visited := 0
 	incomplete := false
 
-	for len(queue) > 0 && visited < maxEcosystemSearchDirs {
+	for len(queue) > 0 && visited < maxSearchDirs {
 		dir := queue[0]
 		queue = queue[1:]
 		visited++
@@ -171,8 +220,8 @@ func detectEcosystemsDeeper(ctx context.Context, client *gitlab.Client, p gitlab
 		}
 
 		entries := mapEntries(tree)
-		if ecosystems := detect.DetectEcosystems(entries); len(ecosystems) > 0 {
-			return ecosystems, nil
+		if found(entries) {
+			return entries, nil
 		}
 		queue = append(queue, directoryPaths(entries)...)
 	}
@@ -182,9 +231,120 @@ func detectEcosystemsDeeper(ctx context.Context, client *gitlab.Client, p gitlab
 	}
 
 	if incomplete {
-		return nil, errors.New("gitlab: ecosystem evidence search could not be completed for one or more subdirectories")
+		return nil, errIncompleteSearch
 	}
 	return nil, nil
+}
+
+// errIncompleteSearch indicates a walkSubdirectories search ended
+// without finding evidence but also without confirming there's none -
+// a fetch failed, or the search bound was hit first. Callers wrap it
+// with detector-specific context before surfacing it.
+var errIncompleteSearch = errors.New("search could not be completed for one or more subdirectories")
+
+// analyzeDockerfiles finds and parses any Dockerfiles in the repository.
+// It looks at the root first (free - rootEntries is already fetched);
+// if that finds no Dockerfile-named file and the repository has
+// commits, it falls back to the same adaptive, bounded subdirectory
+// walk ecosystem detection uses (see walkSubdirectories), stopping as
+// soon as one directory's entries contain a Dockerfile-named file.
+//
+// If a Dockerfile is found but its content can't be fetched, that's
+// reported as an error (unknown, not "no Dockerfile") - unless at least
+// one other candidate in the same repository was fetched successfully,
+// in which case that positive evidence is still reported without an
+// error, matching the same partial-failure handling used elsewhere.
+func analyzeDockerfiles(
+	ctx context.Context,
+	client *gitlab.Client,
+	p gitlab.Project,
+	rootEntries []inventory.Entry,
+	structureError string,
+	structureOK bool,
+	authFailed bool,
+) (dockerfiles []inventory.Dockerfile, analysisError string, newAuthFailure bool) {
+	if authFailed {
+		return []inventory.Dockerfile{}, describeError(gitlab.ErrAuthentication), false
+	}
+	if !structureOK {
+		return []inventory.Dockerfile{}, structureError, false
+	}
+
+	candidates := dockerfileCandidates(rootEntries)
+	if len(candidates) == 0 && p.DefaultBranch != "" {
+		deeper, err := dockerfileCandidatesDeeper(ctx, client, p, rootEntries)
+		if err != nil {
+			return []inventory.Dockerfile{}, describeError(err), errors.Is(err, gitlab.ErrAuthentication)
+		}
+		candidates = deeper
+	}
+	if len(candidates) == 0 {
+		return []inventory.Dockerfile{}, "", false
+	}
+
+	var found []inventory.Dockerfile
+	var firstErr error
+	for _, c := range candidates {
+		content, err := client.GetRawFile(ctx, p.ID, p.DefaultBranch, c.Path)
+		if err != nil {
+			if errors.Is(err, gitlab.ErrAuthentication) {
+				return found, describeError(err), true
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+
+		stages, ports := detect.ParseDockerfile(content)
+		found = append(found, inventory.Dockerfile{Path: c.Path, Stages: stages, ExposedPorts: ports})
+	}
+
+	if firstErr != nil && len(found) == 0 {
+		return []inventory.Dockerfile{}, describeError(firstErr), false
+	}
+	if found == nil {
+		found = []inventory.Dockerfile{}
+	}
+	return found, "", false
+}
+
+// dockerfileCandidates returns the Dockerfile-named file entries in
+// entries (not recursive - entries from one directory level).
+func dockerfileCandidates(entries []inventory.Entry) []inventory.Entry {
+	var candidates []inventory.Entry
+	for _, e := range entries {
+		if e.Type == "file" && looksLikeDockerfile(e.Name) {
+			candidates = append(candidates, e)
+		}
+	}
+	return candidates
+}
+
+// dockerfileCandidatesDeeper walks p's subdirectories (see
+// walkSubdirectories) looking for a Dockerfile-named file, stopping as
+// soon as any directory's entries contain one.
+func dockerfileCandidatesDeeper(ctx context.Context, client *gitlab.Client, p gitlab.Project, rootEntries []inventory.Entry) ([]inventory.Entry, error) {
+	entries, err := walkSubdirectories(ctx, client, p, rootEntries, func(entries []inventory.Entry) bool {
+		return len(dockerfileCandidates(entries)) > 0
+	})
+	if err != nil {
+		if errors.Is(err, gitlab.ErrAuthentication) {
+			return nil, err
+		}
+		return nil, errors.New("gitlab: Dockerfile search could not be completed for one or more subdirectories")
+	}
+	return dockerfileCandidates(entries), nil
+}
+
+// looksLikeDockerfile matches the two overwhelmingly dominant real-world
+// Dockerfile naming conventions: the exact name "Dockerfile", or a
+// "Dockerfile.<suffix>" variant (e.g. "Dockerfile.dev", "Dockerfile.prod").
+// Case-sensitive, matching Docker's own canonical casing - broaden this
+// only once evidence shows other conventions (e.g. lowercase
+// "dockerfile") actually matter.
+func looksLikeDockerfile(name string) bool {
+	return name == "Dockerfile" || strings.HasPrefix(name, "Dockerfile.")
 }
 
 // directoryPaths returns the directory entries from entries, excluding

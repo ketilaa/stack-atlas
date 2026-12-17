@@ -40,19 +40,28 @@ const (
 // only if that fallback lookup itself failed - distinct from having
 // genuinely found no evidence. Like StructureError, it's per-repository
 // and never affects the Document-level Status.
+//
+// Dockerfiles is always present (an empty array when none were found at
+// the repository root - a fact; Dockerfile discovery is root-level only
+// so far, unlike ecosystem detection's bounded fallback).
+// DockerfileAnalysisError is set only if a Dockerfile was found but its
+// content couldn't be fetched or read; it doesn't affect the Document-
+// level Status either.
 type Repository struct {
-	Provider                string      `json:"provider"`
-	ProviderID              string      `json:"provider_id"`
-	Name                    string      `json:"name"`
-	PathWithNamespace       string      `json:"path_with_namespace"`
-	DefaultBranch           string      `json:"default_branch"`
-	WebURL                  string      `json:"web_url"`
-	Archived                bool        `json:"archived"`
-	LastActivityAt          string      `json:"last_activity_at"`
-	TopLevelEntries         []Entry     `json:"top_level_entries"`
-	StructureError          string      `json:"structure_error,omitempty"`
-	Ecosystems              []Ecosystem `json:"ecosystems"`
-	EcosystemDetectionError string      `json:"ecosystem_detection_error,omitempty"`
+	Provider                string       `json:"provider"`
+	ProviderID              string       `json:"provider_id"`
+	Name                    string       `json:"name"`
+	PathWithNamespace       string       `json:"path_with_namespace"`
+	DefaultBranch           string       `json:"default_branch"`
+	WebURL                  string       `json:"web_url"`
+	Archived                bool         `json:"archived"`
+	LastActivityAt          string       `json:"last_activity_at"`
+	TopLevelEntries         []Entry      `json:"top_level_entries"`
+	StructureError          string       `json:"structure_error,omitempty"`
+	Ecosystems              []Ecosystem  `json:"ecosystems"`
+	EcosystemDetectionError string       `json:"ecosystem_detection_error,omitempty"`
+	Dockerfiles             []Dockerfile `json:"dockerfiles"`
+	DockerfileAnalysisError string       `json:"dockerfile_analysis_error,omitempty"`
 }
 
 // Entry is a single top-level repository entry, normalized to a
@@ -69,6 +78,30 @@ type Entry struct {
 type Ecosystem struct {
 	Name     string   `json:"name"`
 	Evidence []string `json:"evidence"`
+}
+
+// Dockerfile is a single parsed Dockerfile found in a repository. Path
+// identifies which Dockerfile this is, since a repository can have more
+// than one (e.g. "Dockerfile", "backend/Dockerfile.prod").
+type Dockerfile struct {
+	Path         string            `json:"path"`
+	Stages       []DockerfileStage `json:"stages"`
+	ExposedPorts []string          `json:"exposed_ports"`
+}
+
+// DockerfileStage is a single build stage (one FROM instruction) within
+// a Dockerfile. Name is empty if the stage has no "AS <name>" clause.
+// BaseImage is captured exactly as written, including the case where it
+// references an earlier named stage rather than an external registry
+// image - that distinction isn't resolved here.
+//
+// Stages preserve the Dockerfile's own instruction order (the build
+// sequence is itself meaningful information), unlike most other lists
+// in this schema which are sorted for determinism independent of
+// ordering that isn't meaningful.
+type DockerfileStage struct {
+	Name      string `json:"name,omitempty"`
+	BaseImage string `json:"base_image"`
 }
 
 // Document is the top-level, versioned inventory output.
@@ -96,31 +129,24 @@ func NewDocument(provider, instanceURL string, collectedAt time.Time, repos []Re
 	sorted := make([]Repository, len(repos))
 	copy(sorted, repos)
 	for i := range sorted {
-		if sorted[i].TopLevelEntries == nil {
-			sorted[i].TopLevelEntries = []Entry{}
-		}
-		entries := make([]Entry, len(sorted[i].TopLevelEntries))
-		copy(entries, sorted[i].TopLevelEntries)
-		sort.Slice(entries, func(a, b int) bool {
-			return entries[a].Path < entries[b].Path
+		sorted[i].TopLevelEntries = sortedCopy(sorted[i].TopLevelEntries, func(a, b Entry) bool {
+			return a.Path < b.Path
 		})
-		sorted[i].TopLevelEntries = entries
 
-		if sorted[i].Ecosystems == nil {
-			sorted[i].Ecosystems = []Ecosystem{}
-		}
-		ecosystems := make([]Ecosystem, len(sorted[i].Ecosystems))
-		copy(ecosystems, sorted[i].Ecosystems)
+		ecosystems := sortedCopy(sorted[i].Ecosystems, func(a, b Ecosystem) bool { return a.Name < b.Name })
 		for j := range ecosystems {
-			evidence := make([]string, len(ecosystems[j].Evidence))
-			copy(evidence, ecosystems[j].Evidence)
-			sort.Strings(evidence)
-			ecosystems[j].Evidence = evidence
+			ecosystems[j].Evidence = sortedCopy(ecosystems[j].Evidence, func(a, b string) bool { return a < b })
 		}
-		sort.Slice(ecosystems, func(a, b int) bool {
-			return ecosystems[a].Name < ecosystems[b].Name
-		})
 		sorted[i].Ecosystems = ecosystems
+
+		dockerfiles := sortedCopy(sorted[i].Dockerfiles, func(a, b Dockerfile) bool { return a.Path < b.Path })
+		for j := range dockerfiles {
+			dockerfiles[j].ExposedPorts = sortedCopy(dockerfiles[j].ExposedPorts, func(a, b string) bool { return a < b })
+			// Stages are deliberately not sorted - their order is the
+			// Dockerfile's own build sequence, which is meaningful.
+			dockerfiles[j].Stages = unsortedCopy(dockerfiles[j].Stages)
+		}
+		sorted[i].Dockerfiles = dockerfiles
 	}
 	sort.Slice(sorted, func(i, j int) bool {
 		return providerIDLess(sorted[i].ProviderID, sorted[j].ProviderID)
@@ -131,18 +157,35 @@ func NewDocument(provider, instanceURL string, collectedAt time.Time, repos []Re
 		status = StatusFailed
 	}
 
-	normalizedErrs := make([]string, len(errs))
-	copy(normalizedErrs, errs)
-
 	return Document{
 		SchemaVersion: SchemaVersion,
 		Provider:      provider,
 		InstanceURL:   instanceURL,
 		CollectedAt:   collectedAt.UTC().Format(time.RFC3339),
 		Status:        status,
-		Errors:        normalizedErrs,
+		Errors:        unsortedCopy(errs),
 		Repositories:  sorted,
 	}
+}
+
+// sortedCopy returns a non-nil copy of s, sorted by less. Centralizing
+// this (rather than repeating "default nil to an empty slice, then
+// sort" at each call site) is what guarantees every list in this schema
+// is deterministic and never null, regardless of how a Repository was
+// constructed before reaching NewDocument.
+func sortedCopy[T any](s []T, less func(a, b T) bool) []T {
+	out := unsortedCopy(s)
+	sort.Slice(out, func(i, j int) bool { return less(out[i], out[j]) })
+	return out
+}
+
+// unsortedCopy returns a non-nil copy of s, preserving its order - for
+// the few lists (e.g. Dockerfile build stages) whose order is itself
+// meaningful information and must not be reordered.
+func unsortedCopy[T any](s []T) []T {
+	out := make([]T, len(s))
+	copy(out, s)
+	return out
 }
 
 // providerIDLess orders provider IDs numerically when both sides are
