@@ -57,19 +57,32 @@ reproducible, and traceable to source.
   container image referenced anywhere in its pod spec (generically, not
   per `kind`) — see `docs/SCHEMA.md`'s "Kubernetes manifest analysis"
   section.
+- Renders Kustomize overlays found the same way: resolving a
+  kustomization file's `resources`/`patchesStrategicMerge`/`patches`
+  fields (including nested bases, transitively) via
+  `sigs.k8s.io/kustomize/api` into final, post-patch resources — e.g.
+  an overlay that patches a base manifest's image tag is reported with
+  the patched value, not the base's literal one. Fails closed on any
+  unresolvable reference (never a partially-patched result) and
+  refuses to resolve anything that looks like a remote (non-repository)
+  reference — see `docs/SCHEMA.md`'s "Kustomize overlay rendering"
+  section.
 - Writes a versioned, structured JSON inventory (see `docs/SCHEMA.md`).
 - Reports collection failures (authentication, network, API errors)
   clearly, without ever logging, printing, or writing the access token.
   A single repository's structure-fetch, ecosystem-detection,
-  Dockerfile-analysis, or Kubernetes-manifest-analysis failure is
-  recorded on that repository only and never fails the whole run.
+  Dockerfile-analysis, Kubernetes-manifest-analysis, or
+  Kustomize-overlay-rendering failure is recorded on that repository
+  only and never fails the whole run.
 
 **Not yet implemented:** cloning or reading repository file *contents*
-beyond Dockerfiles and Kubernetes manifests, unbounded/generic
-recursive structure discovery, Helm/Kustomize template rendering,
-CI/CD parsing, dependency extraction, cross-repository relationships,
-security indicators, AI-assisted analysis, and any Git provider other
-than GitLab. See `docs/ROADMAP.md`.
+beyond Dockerfiles and Kubernetes/Kustomize manifests, unbounded/
+generic recursive structure discovery, Helm chart rendering, Kustomize
+generators (`configMapGenerator`/`secretGenerator`) and other
+transformers (`images`/`replicas`/`namePrefix`/…), ArgoCD `Application`
+manifests, CI/CD parsing, dependency extraction, cross-repository
+relationships, security indicators, AI-assisted analysis, and any Git
+provider other than GitLab. See `docs/ROADMAP.md`.
 
 ## Prerequisites
 
@@ -224,6 +237,24 @@ inventory file is written in that case).
             }
           ]
         }
+      ],
+      "kustomize_overlays": [
+        {
+          "path": "kubernetes/overlays/production/kustomization.yaml",
+          "resources": [
+            {
+              "api_version": "apps/v1",
+              "kind": "Deployment",
+              "name": "payments-service",
+              "namespace": "prod",
+              "images": ["gitlab.example.com:5050/platform/payments-service:1.2.3"],
+              "source_paths": [
+                "kubernetes/base/deployment.yaml",
+                "kubernetes/overlays/production/image-patch.yaml"
+              ]
+            }
+          ]
+        }
       ]
     }
   ]
@@ -305,26 +336,41 @@ statically import, which Go's result cache can get wrong otherwise (see
   build's intermediate compiler/build dependencies are reported the
   same way as its final, actually-shipped base image, with nothing
   indicating which stage is the one that ends up running.
-- Kubernetes resources found at different paths (e.g. a `base/`
-  directory and a `production` overlay that patches it) are recorded
-  independently, with no correlation by identity (matching `kind`/
-  `name`/`namespace`) across them. A single logical component defined
-  once and patched by several overlays is reported as that many
-  separate resource entries — resource counts must not be read as
-  distinct logical components without checking for matching identity
-  across paths first.
-- Kubernetes manifest parsing does not render or resolve Helm charts or
-  Kustomize overlays — only literal, already-concrete YAML is read; a
-  template file that isn't valid standalone YAML (e.g. containing
-  unresolved `{{ ... }}` placeholders) is silently skipped, not
-  reported as an error.
-- That literal reading also means a field that *is* valid YAML but is
-  itself a placeholder a later deploy step is meant to replace (e.g. a
-  production overlay with `image: myapp:dev`, left over from a
-  template or not yet patched) reads as a normal, confirmed value — it
-  is indistinguishable from an intentional one. Unlike the unrendered-
-  template case above (invalid YAML, silently skipped), there's
-  nothing here to detect: the YAML is valid, so it's reported as-is.
+- Kubernetes/Kustomize resources found at different paths (e.g. a
+  `base/` directory and a `production` overlay that patches it) are
+  still recorded independently, as separate `kustomize_overlays`
+  entries each with their own fully-resolved values — rendering an
+  overlay does not merge it with the base it patches into one
+  cross-overlay fact. A consumer comparing a base's entry against an
+  overlay's entry that references it (matching `kind`/`name`/
+  `namespace`) can see what that overlay changed; resource counts
+  still must not be read as distinct logical components without doing
+  that correlation themselves.
+- Kustomize overlay rendering (resolving `resources`/
+  `patchesStrategicMerge`/`patches`, including nested bases) is
+  implemented; Helm chart rendering, Kustomize generators
+  (`configMapGenerator`/`secretGenerator`) and other transformers
+  (`images`/`replicas`/`namePrefix`/…), and ArgoCD `Application`
+  manifests are not. `kubernetes_manifests` (plain, literal YAML) is
+  unaffected either way — a template file that isn't valid standalone
+  YAML (e.g. containing unresolved `{{ ... }}` placeholders) is
+  silently skipped there, not reported as an error.
+- Kustomize's own patch-provenance tracking records which
+  kustomization file *configured* a patch, not which specific patch
+  file was responsible, so a rendered resource's `source_paths`
+  attributes every patch file the configuring kustomization declares.
+  Exact for the common case of one patch per kustomization; a
+  kustomization with multiple patches targeting different resources
+  will over-attribute (list a patch file that didn't actually touch a
+  given resource).
+- For a plain (non-Kustomize) manifest, a field that *is* valid YAML
+  but is itself a placeholder a later deploy step is meant to replace
+  (e.g. `image: myapp:dev`, left over from a template default) reads
+  as a normal, confirmed value — it is indistinguishable from an
+  intentional one. This is resolved for Kustomize-rendered overlays
+  specifically (a `patchesStrategicMerge`/`patches` override is
+  applied, so the final value is the one reported), but still applies
+  to any manifest reached only via `kubernetes_manifests`.
 - A `kind: List` document (the `kubectl get -o yaml` bulk-export
   convention, wrapping several resources under `items:`) is recorded as
   one resource named `"List"` with no images — its embedded `items` are

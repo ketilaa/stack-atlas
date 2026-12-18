@@ -19,13 +19,34 @@ obvious from reading any single file.
    (see `internal/provider/gitlab/client.go`) so a token can't be
    forwarded to an unintended host.
 6. Minimal dependencies — think twice before adding a third-party Go
-   dependency. The one justified exception so far is `gopkg.in/yaml.v3`
-   (Kubernetes manifest parsing): hand-rolling a YAML parser the way
-   Dockerfile parsing hand-rolls a line scanner would be unsafe given
-   YAML's real complexity (multi-document, anchors, quoting), and it
-   has no heavyweight transitive dependencies of its own. That's the
-   bar for the next one too - not "a library exists," but "hand-rolling
-   this specific thing would be unsafe or unreasonably complex."
+   dependency. Two justified exceptions so far:
+   - `gopkg.in/yaml.v3` (Kubernetes manifest parsing): hand-rolling a
+     YAML parser the way Dockerfile parsing hand-rolls a line scanner
+     would be unsafe given YAML's real complexity (multi-document,
+     anchors, quoting), and it has no heavyweight transitive
+     dependencies of its own.
+   - `sigs.k8s.io/kustomize/api` (Kustomize overlay rendering):
+     hand-rolling strategic-merge/JSON6902 patch semantics correctly
+     would risk silently-wrong merged "fact" data, worse than not
+     having the feature at all. Unlike `yaml.v3`, this one does pull in
+     real transitive dependencies (`kyaml`, `sigs.k8s.io/yaml`,
+     `evanphx/json-patch`, …) — a deliberate, scoped exception, not a
+     precedent lowering this bar. Confined to `internal/detect` by a
+     dedicated `internal/archtest` rule so its footprint stays visible
+     and checked rather than spreading unnoticed. It also means
+     talking to a real, non-trivial library whose own internals can
+     surprise you — confirmed empirically (not assumed from docs) that
+     its remote-base loader shells out to a real `git clone`
+     regardless of the in-memory filesystem otherwise used, which is
+     why `internal/discovery` refuses to resolve or fetch anything
+     that looks like a remote reference before it ever reaches this
+     package. When using a dependency like this for something
+     security-relevant, verify its actual behavior against its real
+     source rather than trusting documentation or assumptions.
+
+   That's the bar for the next one too - not "a library exists," but
+   "hand-rolling this specific thing would be unsafe or unreasonably
+   complex."
 7. No speculative abstractions. The provider/inventory/discovery
    package split exists because there's a real seam there today, not
    because a second provider is imminent — don't add a plugin
@@ -41,11 +62,14 @@ obvious from reading any single file.
 - `internal/inventory` — the versioned, provider-agnostic output
   schema. Never imports a provider package.
 - `internal/detect` — pure logic deriving facts (currently: ecosystem
-  detection, Dockerfile parsing, Kubernetes/OpenShift manifest parsing)
-  from already-fetched data (structure entries, raw file bytes). No I/O
+  detection, Dockerfile parsing, Kubernetes/OpenShift manifest parsing,
+  Kustomize overlay rendering) from already-fetched data (structure
+  entries, raw file bytes, a resolved kustomization file graph). No I/O
   of its own, and never imports a provider package — if a detector
   needs more evidence than it was given, that's `internal/discovery`'s
-  job to go fetch, not this package's.
+  job to go fetch, not this package's. `sigs.k8s.io/kustomize` is
+  confined to this package alone (see principle 6, and the
+  `internal/archtest` rule enforcing it).
 - `internal/discovery` — the only package allowed to import both a
   provider package and `internal/inventory`; it's where the mapping
   from provider-specific to generic happens, and where any extra I/O
