@@ -75,13 +75,30 @@ change as earlier increments reveal better next steps.
    decoupled; worth merging into one combined walk only if a third
    detector needing the same pattern shows up and makes the redundancy
    actually expensive.
+5. **Kubernetes manifest analysis.** Discovers and parses plain
+   Kubernetes YAML manifests, plus OpenShift-specific resources (e.g.
+   Routes), found under a top-level `kubernetes/`, `k8s/`, or
+   `openshift/` directory — real inventory data showed these alongside
+   plain Kubernetes manifests on the same instance. Extracts each
+   resource's `apiVersion`/`kind`/`name`/`namespace`, plus every
+   container image referenced anywhere in its pod spec, via a generic
+   recursive walk (`containers`/`initContainers` anywhere in `spec`)
+   rather than a path hardcoded per `kind` — this is what lets an
+   OpenShift `Route` or a `CronJob`'s deeply nested pod spec be handled
+   without a special case for either. See `docs/SCHEMA.md`'s
+   "Kubernetes manifest analysis" section.
+
+   Known, deliberately deferred: unlike (3) and (4), there is no
+   bounded-fallback descent into nested subdirectories yet — only a
+   top-level `kubernetes/`/`k8s/`/`openshift/` directory is searched,
+   since no real-world evidence has yet shown manifests living deeper
+   than that (if it does, add the same fallback the other two
+   detectors use). Helm charts and Kustomize overlays are not rendered
+   or resolved — a template file that isn't valid standalone YAML is
+   silently skipped, not reported as an error; that's (6)'s concern.
 
 ## Hypothesized next increments
 
-5. **Kubernetes manifest analysis.** Discover and parse plain Kubernetes
-   YAML manifests, plus OpenShift-specific resources (e.g. Routes,
-   Templates under `openshift/`) — real inventory data showed these
-   alongside plain Kubernetes manifests on the same instance.
 6. **Helm, Kustomize, and ArgoCD support.** Extend (5) to templated/
    overlay deployment configuration (Helm, Kustomize), plus parsing
    ArgoCD `Application` manifests (`argocd/`) as GitOps orchestration

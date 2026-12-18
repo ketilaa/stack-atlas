@@ -463,3 +463,139 @@ func TestNewDocument_DockerfilesSortedByPathButStagesPreserveOrder(t *testing.T)
 		t.Errorf("Stages order = %+v, want preserved as given (not sorted)", stages)
 	}
 }
+
+func TestKubernetesManifest_JSONFieldNames(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{
+			Provider:   "gitlab",
+			ProviderID: "1",
+			Name:       "example",
+			KubernetesManifests: []inventory.KubernetesManifest{
+				{
+					Path: "kubernetes/deployment.yaml",
+					Resources: []inventory.KubernetesResource{
+						{APIVersion: "apps/v1", Kind: "Deployment", Name: "api", Namespace: "default", Images: []string{"nginx:1.27"}},
+					},
+				},
+			},
+		},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []struct {
+			KubernetesManifests []map[string]json.RawMessage `json:"kubernetes_manifests"`
+		} `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+
+	km := raw.Repositories[0].KubernetesManifests[0]
+	for _, field := range []string{"path", "resources"} {
+		if _, ok := km[field]; !ok {
+			t.Errorf("expected kubernetes manifest field %q in JSON output", field)
+		}
+	}
+
+	var resources []map[string]json.RawMessage
+	if err := json.Unmarshal(km["resources"], &resources); err != nil {
+		t.Fatalf("Unmarshal(resources) returned error: %v", err)
+	}
+	for _, field := range []string{"api_version", "kind", "name", "namespace", "images"} {
+		if _, ok := resources[0][field]; !ok {
+			t.Errorf("expected resource field %q in JSON output", field)
+		}
+	}
+}
+
+func TestDocument_NilKubernetesManifestsMarshalAsEmptyArray(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{Provider: "gitlab", ProviderID: "1", Name: "example"},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []map[string]json.RawMessage `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+	if string(raw.Repositories[0]["kubernetes_manifests"]) != "[]" {
+		t.Errorf(`kubernetes_manifests = %s, want []`, raw.Repositories[0]["kubernetes_manifests"])
+	}
+}
+
+func TestDocument_KubernetesAnalysisErrorOmittedWhenEmpty(t *testing.T) {
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), []inventory.Repository{
+		{Provider: "gitlab", ProviderID: "1", Name: "ok", KubernetesAnalysisError: ""},
+		{Provider: "gitlab", ProviderID: "2", Name: "broken", KubernetesAnalysisError: "gitlab: API request failed with status 404"},
+	}, nil)
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal() returned error: %v", err)
+	}
+
+	var raw struct {
+		Repositories []map[string]json.RawMessage `json:"repositories"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		t.Fatalf("Unmarshal() returned error: %v", err)
+	}
+	if _, ok := raw.Repositories[0]["kubernetes_analysis_error"]; ok {
+		t.Errorf("kubernetes_analysis_error present for a repository with no error: %s", raw.Repositories[0]["kubernetes_analysis_error"])
+	}
+	if string(raw.Repositories[1]["kubernetes_analysis_error"]) != `"gitlab: API request failed with status 404"` {
+		t.Errorf("kubernetes_analysis_error = %s, want the error message quoted", raw.Repositories[1]["kubernetes_analysis_error"])
+	}
+}
+
+func TestNewDocument_KubernetesManifestsSortedButResourceOrderAndImagesHandledCorrectly(t *testing.T) {
+	repos := []inventory.Repository{
+		{
+			Provider:   "gitlab",
+			ProviderID: "1",
+			Name:       "example",
+			KubernetesManifests: []inventory.KubernetesManifest{
+				{
+					Path: "kubernetes/b.yaml",
+					Resources: []inventory.KubernetesResource{
+						{Kind: "Service", Name: "svc"},
+						{Kind: "Deployment", Name: "api", Images: []string{"nginx:1.27", "busybox:1.36"}},
+					},
+				},
+				{Path: "kubernetes/a.yaml"},
+			},
+		},
+	}
+
+	doc := inventory.NewDocument("gitlab", "https://gitlab.example.com", time.Now(), repos, nil)
+
+	km := doc.Repositories[0].KubernetesManifests
+	if len(km) != 2 || km[0].Path != "kubernetes/a.yaml" || km[1].Path != "kubernetes/b.yaml" {
+		t.Fatalf("KubernetesManifests order = %+v, want sorted by path", km)
+	}
+
+	// Resource order within a manifest must NOT be reordered - it
+	// reflects the multi-document YAML file's own order.
+	resources := km[1].Resources
+	if len(resources) != 2 || resources[0].Name != "svc" || resources[1].Name != "api" {
+		t.Errorf("Resources order = %+v, want preserved as given (not sorted)", resources)
+	}
+
+	// Images have no meaningful order of their own, unlike resources -
+	// sorted for determinism.
+	images := resources[1].Images
+	if len(images) != 2 || images[0] != "busybox:1.36" || images[1] != "nginx:1.27" {
+		t.Errorf("Images order = %v, want sorted", images)
+	}
+}

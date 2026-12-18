@@ -40,6 +40,21 @@ incompatible changes can be detected by consumers.
           ],
           "exposed_ports": ["8080"]
         }
+      ],
+      "kubernetes_manifests": [
+        {
+          "path": "kubernetes/deployment.yaml",
+          "resources": [
+            { "api_version": "v1", "kind": "Service", "name": "payments-service", "images": [] },
+            {
+              "api_version": "apps/v1",
+              "kind": "Deployment",
+              "name": "payments-service",
+              "namespace": "prod",
+              "images": ["gitlab.example.com:5050/platform/payments-service:1.2.3"]
+            }
+          ]
+        }
       ]
     },
     {
@@ -53,7 +68,8 @@ incompatible changes can be detected by consumers.
       "last_activity_at": "2024-02-01T00:00:00Z",
       "top_level_entries": [],
       "ecosystems": [],
-      "dockerfiles": []
+      "dockerfiles": [],
+      "kubernetes_manifests": []
     },
     {
       "provider": "gitlab",
@@ -69,7 +85,9 @@ incompatible changes can be detected by consumers.
       "ecosystems": [],
       "ecosystem_detection_error": "gitlab: API request failed with status 404",
       "dockerfiles": [],
-      "dockerfile_analysis_error": "gitlab: API request failed with status 404"
+      "dockerfile_analysis_error": "gitlab: API request failed with status 404",
+      "kubernetes_manifests": [],
+      "kubernetes_analysis_error": "gitlab: API request failed with status 404"
     },
     {
       "provider": "gitlab",
@@ -86,7 +104,8 @@ incompatible changes can be detected by consumers.
       "ecosystems": [
         { "name": "jvm", "evidence": ["backend/src/pom.xml"] }
       ],
-      "dockerfiles": []
+      "dockerfiles": [],
+      "kubernetes_manifests": []
     }
   ]
 }
@@ -122,6 +141,8 @@ incompatible changes can be detected by consumers.
 | `ecosystem_detection_error` | string | Present only if ecosystem detection itself failed (couldn't fetch the data needed, not "found nothing"). Omitted on success, including when detection genuinely confirmed no evidence exists. |
 | `dockerfiles`         | array   | Parsed Dockerfiles found at the repository root. Always present (an empty array when none were found). |
 | `dockerfile_analysis_error` | string | Present only if a Dockerfile was found but its content couldn't be fetched or read. Omitted on success, including when there's genuinely no Dockerfile at the root. |
+| `kubernetes_manifests` | array  | Parsed Kubernetes/OpenShift manifests found under a top-level `kubernetes/`, `k8s/`, or `openshift/` directory. Always present (an empty array when none were found). |
+| `kubernetes_analysis_error` | string | Present only if a manifest directory was found but a file inside it couldn't be listed, fetched, or read. Omitted on success, including when there's genuinely no such directory. |
 
 ### Top-level entry fields
 
@@ -235,6 +256,73 @@ pointless fetch with no reliable file list to search. An authentication
 failure stops analysis immediately and is treated as systemic, exactly
 like `structure_error`/`ecosystem_detection_error`'s own short-circuit.
 
+### Kubernetes manifest fields
+
+| Field       | Type   | Description                                                              |
+|-------------|--------|----------------------------------------------------------------------------|
+| `path`      | string | Path of the YAML file this manifest was parsed from.                     |
+| `resources` | array  | One entry per YAML document in the file that looked like a Kubernetes/OpenShift resource, **in the file's own document order** — like Dockerfile `stages`, this order is not sorted, since it reflects the file's own structure rather than an API response order. |
+
+### Kubernetes resource fields
+
+| Field         | Type     | Description                                                              |
+|---------------|----------|---------------------------------------------------------------------------|
+| `api_version` | string   | The document's `apiVersion`, exactly as written (e.g. `"apps/v1"`, `"route.openshift.io/v1"`). |
+| `kind`        | string   | The document's `kind`, exactly as written (e.g. `"Deployment"`, `"Route"`). |
+| `name`        | string   | The resource's `metadata.name`.                                          |
+| `namespace`   | string   | The resource's `metadata.namespace`, if set. Omitted when absent.        |
+| `images`      | string[] | Every `image` field found under any `containers`/`initContainers`/`ephemeralContainers` list anywhere in the document's `spec` (recursively, not a fixed per-`kind` path), deduplicated against itself only in that it's taken as written, sorted. Empty for a resource kind that has no pod spec (e.g. a `Service`). |
+
+### Kubernetes manifest analysis
+
+Manifest discovery looks only at top-level directories named
+`kubernetes`, `k8s`, or `openshift` — all three are treated as
+equivalent evidence of the same thing, since OpenShift manifests are
+ordinary Kubernetes-shaped YAML. Unlike ecosystem/Dockerfile detection,
+there is currently no bounded-descent fallback into nested
+subdirectories: real-world evidence for those two detectors showed
+nesting, but no equivalent evidence has yet justified the same for
+Kubernetes manifests. This is a scope decision, not a technical
+limitation, and may be revisited the same way the other two detectors'
+fallback search was added once real nesting evidence appears.
+
+Every `.yaml`/`.yml` file directly inside a matching directory is a
+candidate. Each candidate is parsed as a (possibly multi-document) YAML
+stream; a document is only treated as a Kubernetes/OpenShift resource
+if it has both `apiVersion` and `kind` set — a document missing either
+(e.g. a Helm chart's `values.yaml`, or an unresolved Helm template that
+isn't valid YAML at all) is silently skipped, not reported as an error,
+since it simply isn't manifest evidence. Helm and Kustomize templates
+are not rendered or resolved; only literal, already-concrete YAML is
+read. A `kind: List` document (the `kubectl get -o yaml` bulk-export
+convention, wrapping several resources under `items:`) is likewise not
+unwrapped — it is recorded as a single resource named `"List"` with no
+images, not as its embedded items. This is a deliberate scope
+limitation (no real-world evidence of this convention has been seen
+yet), not a bug.
+
+Image extraction walks the document's `spec` generically rather than
+hardcoding a path per `kind`: any `containers`, `initContainers`, or
+`ephemeralContainers` list found anywhere in the structure contributes
+its items' `image` fields. This means a `Deployment`'s
+`spec.template.spec.containers`, a `CronJob`'s deeply nested
+`spec.jobTemplate.spec.template.spec.containers`, and any other
+pod-spec-shaped nesting are all found the same way, without a
+per-`kind` special case — including `kind`s this detector has never
+been told about.
+
+The same facts/unknowns/failures distinction applies here as elsewhere:
+if a matching directory exists but listing it or fetching one of its
+files fails, that's reported as `kubernetes_analysis_error` (unknown),
+not treated as "no manifests." If multiple candidate files exist and
+only some fail to fetch, the ones that succeeded are still reported
+without an error — partial evidence is still evidence. Analysis is
+skipped entirely (not attempted) when the root structure fetch itself
+already failed, reusing that same error rather than attempting a
+pointless fetch with no reliable file list to search. An authentication
+failure stops analysis immediately and is treated as systemic, exactly
+like the other detectors' own short-circuit.
+
 ### Empty repositories
 
 A repository with no commits yet has no default branch. Stack Atlas
@@ -258,16 +346,18 @@ repositories and metadata on the provider side, every other field is
 identical between runs, including ordering: `repositories` is sorted by
 `provider_id`, each repository's `top_level_entries` is sorted by
 `path`, `ecosystems` is sorted by `name` (with each ecosystem's
-`evidence` sorted too), and `dockerfiles` is sorted by `path` (with
-each Dockerfile's `exposed_ports` sorted too) — none of these rely on
-whatever order the provider's API happened to return results in
-(GitLab's tree API in particular documents no guaranteed stable order).
-The one deliberate exception is a Dockerfile's `stages`: that order is
-the build sequence itself, not an artifact of API response order, so
-reordering it would destroy real information rather than protect
-against noise. This is what makes two inventory snapshots diffable: an
-unrelated reordering in the provider's response never shows up as a
-spurious change.
+`evidence` sorted too), `dockerfiles` is sorted by `path` (with
+each Dockerfile's `exposed_ports` sorted too), and `kubernetes_manifests`
+is sorted by `path` (with each manifest's `resources[].images` sorted
+too) — none of these rely on whatever order the provider's API happened
+to return results in (GitLab's tree API in particular documents no
+guaranteed stable order). The deliberate exceptions are a Dockerfile's
+`stages` and a Kubernetes manifest's `resources`: both orders are the
+file's own meaningful sequence (a build order, a document order), not
+an artifact of API response order, so reordering either would destroy
+real information rather than protect against noise. This is what makes
+two inventory snapshots diffable: an unrelated reordering in the
+provider's response never shows up as a spurious change.
 
 ## Partial and failed collection
 
@@ -284,13 +374,14 @@ result rather than always being empty.
 This schema deliberately only models what's been collected so far:
 repository identity/metadata (increment 1), top-level repository
 structure (increment 2), detected build/language ecosystems
-(increment 3), and parsed Dockerfiles (increment 4). It is expected to
-grow additive fields (e.g. Kubernetes manifests, dependency facts) in
-later increments without requiring a schema version bump, as long as
-existing fields keep their meaning. A breaking change (renaming or
-removing a field, changing its type or semantics) will bump
-`schema_version`. `dockerfiles` is itself an example of the pattern
-continuing: increment 4 read `top_level_entries` as evidence rather
-than re-fetching repository structure on its own, and later increments
+(increment 3), parsed Dockerfiles (increment 4), and parsed
+Kubernetes/OpenShift manifests (increment 5). It is expected to grow
+additive fields (e.g. dependency facts) in later increments without
+requiring a schema version bump, as long as existing fields keep their
+meaning. A breaking change (renaming or removing a field, changing its
+type or semantics) will bump `schema_version`. `dockerfiles` and
+`kubernetes_manifests` are themselves examples of the pattern
+continuing: both read `top_level_entries` as evidence rather than
+re-fetching repository structure on their own, and later increments
 are expected to keep reading `ecosystems`/`dockerfiles`/
-`top_level_entries` the same way.
+`kubernetes_manifests`/`top_level_entries` the same way.

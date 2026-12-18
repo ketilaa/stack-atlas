@@ -1060,6 +1060,344 @@ func TestRun_DockerfileAnalysisStopsOnAuthFailureAndShortCircuitsLaterRepos(t *t
 	}
 }
 
+func TestRun_ParsesKubernetesManifestInKubernetesDirectory(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n  template:\n    spec:\n      containers:\n        - name: api\n          image: myregistry/api:1.0.0\n"))
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"}]`))
+			case "kubernetes":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"b","name":"deployment.yaml","type":"blob","path":"kubernetes/deployment.yaml"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.KubernetesManifests) != 1 || repo.KubernetesManifests[0].Path != "kubernetes/deployment.yaml" {
+		t.Fatalf("KubernetesManifests = %+v, want a single kubernetes/deployment.yaml manifest", repo.KubernetesManifests)
+	}
+	resources := repo.KubernetesManifests[0].Resources
+	if len(resources) != 1 || resources[0].Kind != "Deployment" || resources[0].Name != "api" {
+		t.Fatalf("Resources = %+v, want a single Deployment/api", resources)
+	}
+	if len(resources[0].Images) != 1 || resources[0].Images[0] != "myregistry/api:1.0.0" {
+		t.Errorf("Images = %v, want [myregistry/api:1.0.0]", resources[0].Images)
+	}
+	if repo.KubernetesAnalysisError != "" {
+		t.Errorf("KubernetesAnalysisError = %q, want empty", repo.KubernetesAnalysisError)
+	}
+}
+
+func TestRun_KubernetesAnalysisErrorPrefersFetchErrorOverEarlierListingError(t *testing.T) {
+	// kubernetes/ lists fine but contributes no candidates (empty dir);
+	// openshift/ lists fine too and contributes one candidate whose
+	// content fetch then 404s. If an unrelated directory had instead
+	// failed to list (e.g. a transient 500), that listing failure must
+	// not end up masking this more relevant, more specific fetch error
+	// - the fetch failure is the one actually blocking "no manifests
+	// found" from being a confirmed fact here.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusNotFound)
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"},{"id":"b","name":"openshift","type":"tree","path":"openshift"}]`))
+			case "kubernetes":
+				w.WriteHeader(http.StatusInternalServerError)
+			case "openshift":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"c","name":"route.yaml","type":"blob","path":"openshift/route.yaml"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if !strings.Contains(repo.KubernetesAnalysisError, "404") {
+		t.Errorf("KubernetesAnalysisError = %q, want it to reference the 404 from openshift/route.yaml's fetch, not the earlier kubernetes/ listing's 500", repo.KubernetesAnalysisError)
+	}
+}
+
+func TestRun_NoKubernetesDirectoryReportsEmptyWithoutError(t *testing.T) {
+	server := newGitLabStub(t, []gitlabProjectJSON{
+		{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+	})
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.KubernetesManifests) != 0 {
+		t.Errorf("KubernetesManifests = %+v, want empty", repo.KubernetesManifests)
+	}
+	if repo.KubernetesAnalysisError != "" {
+		t.Errorf("KubernetesAnalysisError = %q, want empty - genuinely no kubernetes/k8s/openshift directory at root", repo.KubernetesAnalysisError)
+	}
+}
+
+func TestRun_MatchesK8sAndOpenShiftDirectoryNames(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusOK)
+			switch {
+			case strings.Contains(r.URL.Path, "k8s/service.yaml"):
+				w.Write([]byte("apiVersion: v1\nkind: Service\nmetadata:\n  name: svc\n"))
+			case strings.Contains(r.URL.Path, "openshift/route.yaml"):
+				w.Write([]byte("apiVersion: route.openshift.io/v1\nkind: Route\nmetadata:\n  name: rt\n"))
+			default:
+				t.Errorf("unexpected file request: %s", r.URL.Path)
+			}
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"k8s","type":"tree","path":"k8s"},{"id":"b","name":"openshift","type":"tree","path":"openshift"}]`))
+			case "k8s":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"c","name":"service.yaml","type":"blob","path":"k8s/service.yaml"}]`))
+			case "openshift":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"d","name":"route.yaml","type":"blob","path":"openshift/route.yaml"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.KubernetesManifests) != 2 {
+		t.Fatalf("got %d manifests, want 2 (one from k8s/, one from openshift/)", len(repo.KubernetesManifests))
+	}
+}
+
+func TestRun_NonManifestYAMLFileSilentlySkipped(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusOK)
+			// A Helm template with unresolved {{ }} syntax - not valid
+			// standalone YAML.
+			w.Write([]byte("apiVersion: v1\nkind: {{ .Values.kind }}\n"))
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"}]`))
+			case "kubernetes":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"b","name":"deployment.yaml","type":"blob","path":"kubernetes/deployment.yaml"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.KubernetesManifests) != 0 {
+		t.Errorf("KubernetesManifests = %+v, want empty (unparseable, not valid evidence)", repo.KubernetesManifests)
+	}
+	if repo.KubernetesAnalysisError != "" {
+		t.Errorf("KubernetesAnalysisError = %q, want empty - an unparseable file is not a fetch failure", repo.KubernetesAnalysisError)
+	}
+}
+
+func TestRun_KubernetesManifestFetchFailureRecordedWithoutFailingRun(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusInternalServerError)
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"}]`))
+			case "kubernetes":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"b","name":"deployment.yaml","type":"blob","path":"kubernetes/deployment.yaml"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	if doc.Status != inventory.StatusSuccess {
+		t.Fatalf("Status = %q, want success - a single repo's manifest-fetch failure must not fail the whole run", doc.Status)
+	}
+	repo := doc.Repositories[0]
+	if len(repo.KubernetesManifests) != 0 {
+		t.Errorf("KubernetesManifests = %+v, want empty on failure", repo.KubernetesManifests)
+	}
+	if repo.KubernetesAnalysisError == "" {
+		t.Error("KubernetesAnalysisError is empty, want a recorded failure")
+	}
+}
+
+func TestRun_KubernetesDirectoryListingFailureRecordedWithoutFailingRun(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"}]`))
+			case "kubernetes":
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	if doc.Status != inventory.StatusSuccess {
+		t.Fatalf("Status = %q, want success", doc.Status)
+	}
+	repo := doc.Repositories[0]
+	if len(repo.KubernetesManifests) != 0 {
+		t.Errorf("KubernetesManifests = %+v, want empty on failure", repo.KubernetesManifests)
+	}
+	if repo.KubernetesAnalysisError == "" {
+		t.Error("KubernetesAnalysisError is empty, want a recorded failure - the kubernetes/ directory listing itself failed")
+	}
+}
+
+func TestRun_KubernetesAnalysisSkippedWhenStructureFetchFailed(t *testing.T) {
+	k8sRequested := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/repository/files/") || strings.Contains(r.URL.Path, "kubernetes") {
+			k8sRequested = true
+		}
+		if strings.Contains(r.URL.Path, "/repository/tree") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+			{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+		})))
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if k8sRequested {
+		t.Error("a Kubernetes-related fetch was attempted despite the structure fetch itself having already failed")
+	}
+	if repo.KubernetesAnalysisError != repo.StructureError {
+		t.Errorf("KubernetesAnalysisError = %q, want it to match StructureError (%q) - same root cause", repo.KubernetesAnalysisError, repo.StructureError)
+	}
+}
+
+func TestRun_KubernetesAnalysisStopsOnAuthFailureAndShortCircuitsLaterRepos(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/tree") && r.URL.Query().Get("path") == "kubernetes":
+			w.WriteHeader(http.StatusUnauthorized)
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"}]`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+				{ID: 2, Name: "beta", PathWithNamespace: "team/beta", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	if doc.Status != inventory.StatusSuccess {
+		t.Fatalf("Status = %q, want success - project listing itself succeeded", doc.Status)
+	}
+	for _, r := range doc.Repositories {
+		if r.KubernetesAnalysisError == "" {
+			t.Errorf("repository %q: KubernetesAnalysisError is empty, want the auth failure recorded", r.Name)
+		}
+	}
+	if doc.Repositories[1].StructureError == "" {
+		t.Error("repo 2 StructureError is empty, want the systemic auth failure from repo 1 to have short-circuited repo 2's structure fetch too")
+	}
+}
+
 type treeCallRecorder struct {
 	paths []string
 }

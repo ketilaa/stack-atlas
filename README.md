@@ -48,19 +48,25 @@ reproducible, and traceable to source.
   and exposed ports. Same root-first, bounded-fallback-search pattern
   as ecosystem detection, searched independently — see
   `docs/SCHEMA.md`'s "Dockerfile analysis" section.
+- Parses Kubernetes/OpenShift manifests found under a top-level
+  `kubernetes/`, `k8s/`, or `openshift/` directory, extracting each
+  resource's `apiVersion`/`kind`/`name`/`namespace` and every container
+  image referenced anywhere in its pod spec (generically, not per
+  `kind`) — see `docs/SCHEMA.md`'s "Kubernetes manifest analysis"
+  section.
 - Writes a versioned, structured JSON inventory (see `docs/SCHEMA.md`).
 - Reports collection failures (authentication, network, API errors)
   clearly, without ever logging, printing, or writing the access token.
-  A single repository's structure-fetch, ecosystem-detection, or
-  Dockerfile-analysis failure is recorded on that repository only and
-  never fails the whole run.
+  A single repository's structure-fetch, ecosystem-detection,
+  Dockerfile-analysis, or Kubernetes-manifest-analysis failure is
+  recorded on that repository only and never fails the whole run.
 
 **Not yet implemented:** cloning or reading repository file *contents*
-beyond Dockerfiles, unbounded/generic recursive structure discovery,
-Kubernetes/Helm manifest analysis, CI/CD parsing, dependency
-extraction, cross-repository relationships, security indicators,
-AI-assisted analysis, and any Git provider other than GitLab. See
-`docs/ROADMAP.md`.
+beyond Dockerfiles and Kubernetes manifests, unbounded/generic
+recursive structure discovery, Helm/Kustomize template rendering,
+CI/CD parsing, dependency extraction, cross-repository relationships,
+security indicators, AI-assisted analysis, and any Git provider other
+than GitLab. See `docs/ROADMAP.md`.
 
 ## Prerequisites
 
@@ -200,6 +206,21 @@ inventory file is written in that case).
           ],
           "exposed_ports": ["8080"]
         }
+      ],
+      "kubernetes_manifests": [
+        {
+          "path": "kubernetes/deployment.yaml",
+          "resources": [
+            { "api_version": "v1", "kind": "Service", "name": "payments-service", "images": [] },
+            {
+              "api_version": "apps/v1",
+              "kind": "Deployment",
+              "name": "payments-service",
+              "namespace": "prod",
+              "images": ["gitlab.example.com:5050/platform/payments-service:1.2.3"]
+            }
+          ]
+        }
       ]
     }
   ]
@@ -235,18 +256,23 @@ statically import, which Go's result cache can get wrong otherwise (see
   look deeper than that (an adaptive, bounded fallback search), but
   only as far as they need to find evidence — each stops as soon as it
   does, so a repo with multiple components at different depths won't
-  necessarily have all of them detected.
+  necessarily have all of them detected. Kubernetes manifest discovery
+  does not have this fallback: it only looks inside a top-level
+  `kubernetes/`/`k8s/`/`openshift/` directory, not nested ones, since
+  (unlike the other two detectors) no real-world evidence has yet shown
+  manifests living deeper than that.
 - Ecosystem detection's and Dockerfile discovery's fallback searches
   are independent of each other — for a repository with no evidence at
   the root for either, both end up walking the same subdirectories
   separately rather than sharing one combined walk. Accepted for now
   as the cost of keeping the two decoupled; worth revisiting if a third
   detector needing the same pattern shows up.
-- Structure, ecosystem-detection, and Dockerfile fetches all run one
-  repository at a time, sequentially — on an instance with hundreds of
-  repositories, total run time scales with repository count. Not
-  optimized yet since it hasn't been shown to be a real bottleneck; a
-  bulk/concurrent fetch is a candidate if it becomes one.
+- Structure, ecosystem-detection, Dockerfile, and Kubernetes-manifest
+  fetches all run one repository at a time, sequentially — on an
+  instance with hundreds of repositories, total run time scales with
+  repository count. Not optimized yet since it hasn't been shown to be
+  a real bottleneck; a bulk/concurrent fetch is a candidate if it
+  becomes one.
 - Ecosystem detection is filename-based presence detection only (does a
   known marker file exist), not content parsing — no dependency
   extraction from `go.mod`/`package.json`/etc. yet, and Maven/Gradle
@@ -256,8 +282,18 @@ statically import, which Go's result cache can get wrong otherwise (see
   multi-line (backslash-continued) `FROM`/`EXPOSE` instructions aren't
   handled, and build-arg substitution (e.g. `FROM $BASE_IMAGE`) is
   captured literally rather than resolved.
-- No scanning of Kubernetes manifests, CI/CD, dependencies, or security
-  indicators yet.
+- Kubernetes manifest parsing does not render or resolve Helm charts or
+  Kustomize overlays — only literal, already-concrete YAML is read; a
+  template file that isn't valid standalone YAML (e.g. containing
+  unresolved `{{ ... }}` placeholders) is silently skipped, not
+  reported as an error.
+- A `kind: List` document (the `kubectl get -o yaml` bulk-export
+  convention, wrapping several resources under `items:`) is recorded as
+  one resource named `"List"` with no images — its embedded `items` are
+  not unwrapped into their own entries. Not yet implemented because no
+  real-world evidence has shown this convention in use; revisit once it
+  does.
+- No CI/CD parsing, dependency extraction, or security indicators yet.
 - Only one Git provider's worth of behavior exists today, so the
   provider/inventory separation is informed by a single example and may
   need to flex once a second provider or scanner is added.
