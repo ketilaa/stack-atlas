@@ -244,6 +244,15 @@ captured literally rather than resolved — both deliberate
 simplifications, since real-world Dockerfiles overwhelmingly write
 these two instructions on a single line without variable substitution.
 
+`stages` are recorded in file order with no classification of which
+stage is build-time-only versus the one that actually ships as the
+runtime image — a multi-stage build's compiler/build-tool base images
+are reported identically to its final stage's base image. Consumers
+that care about runtime dependencies specifically (as opposed to the
+full build), should not assume the last stage is always the runtime
+one without checking the Dockerfile themselves (e.g. a `docker build
+--target` invocation elsewhere in CI could ship an earlier stage).
+
 The same facts/unknowns/failures distinction applies here as elsewhere:
 if a Dockerfile-named file is found but its content can't be fetched,
 that's reported as `dockerfile_analysis_error` (unknown), not treated
@@ -299,6 +308,20 @@ doesn't obviously apply to Kubernetes manifests, but it's reused as-is
 since no real-world evidence has shown manifests living under a
 `vendor/`-named directory - revisit if that changes.
 
+Resources found at different paths are never correlated by identity:
+a `kubernetes/base/deployment.yaml` and a
+`kubernetes/overrides/production/deployment.yaml` that patches the
+same logical `Deployment` are reported as two independent entries in
+two different manifests' `resources`, matched only in that they
+happen to share a `kind`/`name`/`namespace` - nothing in this schema
+links them as "the same component, patched." (`namespace` matters
+here same as it does for real resource identity: two `Deployment`s
+both named `api`, one in `staging` and one in `production`, are
+different logical components, not the same one patched.) Consumers
+must not treat the number of resource entries sharing a
+`kind`/`name`/`namespace` across paths as the number of distinct
+logical components without correlating identity themselves.
+
 Every `.yaml`/`.yml` file found this way is a candidate. Each candidate
 is parsed as a (possibly multi-document) YAML
 stream; a document is only treated as a Kubernetes/OpenShift resource
@@ -307,7 +330,23 @@ if it has both `apiVersion` and `kind` set — a document missing either
 isn't valid YAML at all) is silently skipped, not reported as an error,
 since it simply isn't manifest evidence. Helm and Kustomize templates
 are not rendered or resolved; only literal, already-concrete YAML is
-read. A `kind: List` document (the `kubectl get -o yaml` bulk-export
+read. This means a value that is itself a placeholder meant to be
+replaced by a later deploy step - e.g. a production overlay's
+`image: myapp:dev`, left over from a template default or not yet
+patched - is valid YAML and reads as a normal, confirmed value; it is
+indistinguishable here from an intentional one. This is a different
+gap from the unrendered-template case above (that's invalid YAML,
+silently skipped) - here the YAML is valid, so there is nothing for
+parsing to detect.
+
+Resources and images recorded here describe what is *configured* for
+deployment, never what is actually deployed or running. A manifest's
+existence in a `production`-named overlay is evidence of intended
+configuration, not confirmation that it is live on a cluster;
+confirming that would require querying the target runtime itself,
+which is out of scope for this schema.
+
+A `kind: List` document (the `kubectl get -o yaml` bulk-export
 convention, wrapping several resources under `items:`) is likewise not
 unwrapped — it is recorded as a single resource named `"List"` with no
 images, not as its embedded items. This is a deliberate scope

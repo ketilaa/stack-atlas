@@ -247,6 +247,12 @@ statically import, which Go's result cache can get wrong otherwise (see
 
 ## Current limitations
 
+- Everything collected describes what exists in source control and what's
+  configured for deployment — never what's actually deployed or running.
+  A production-overlay manifest referencing an image is evidence of
+  intended configuration, not confirmation that it's live; confirming
+  actual running state would mean querying the target runtime (e.g. the
+  Kubernetes API itself), which this tool deliberately doesn't do.
 - GitLab only — no GitHub, Azure DevOps, or other provider support yet.
 - No configuration file — environment variables and flags only.
 - No retry/backoff for transient errors or GitLab rate limiting (HTTP
@@ -294,11 +300,31 @@ statically import, which Go's result cache can get wrong otherwise (see
   multi-line (backslash-continued) `FROM`/`EXPOSE` instructions aren't
   handled, and build-arg substitution (e.g. `FROM $BASE_IMAGE`) is
   captured literally rather than resolved.
+- Dockerfile `stages` are recorded in build order but not classified as
+  build-time-only versus the final runtime stage — a multi-stage
+  build's intermediate compiler/build dependencies are reported the
+  same way as its final, actually-shipped base image, with nothing
+  indicating which stage is the one that ends up running.
+- Kubernetes resources found at different paths (e.g. a `base/`
+  directory and a `production` overlay that patches it) are recorded
+  independently, with no correlation by identity (matching `kind`/
+  `name`/`namespace`) across them. A single logical component defined
+  once and patched by several overlays is reported as that many
+  separate resource entries — resource counts must not be read as
+  distinct logical components without checking for matching identity
+  across paths first.
 - Kubernetes manifest parsing does not render or resolve Helm charts or
   Kustomize overlays — only literal, already-concrete YAML is read; a
   template file that isn't valid standalone YAML (e.g. containing
   unresolved `{{ ... }}` placeholders) is silently skipped, not
   reported as an error.
+- That literal reading also means a field that *is* valid YAML but is
+  itself a placeholder a later deploy step is meant to replace (e.g. a
+  production overlay with `image: myapp:dev`, left over from a
+  template or not yet patched) reads as a normal, confirmed value — it
+  is indistinguishable from an intentional one. Unlike the unrendered-
+  template case above (invalid YAML, silently skipped), there's
+  nothing here to detect: the YAML is valid, so it's reported as-is.
 - A `kind: List` document (the `kubectl get -o yaml` bulk-export
   convention, wrapping several resources under `items:`) is recorded as
   one resource named `"List"` with no images — its embedded `items` are
