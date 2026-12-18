@@ -84,6 +84,17 @@ change as earlier increments reveal better next steps.
    shown to be expensive enough in practice (e.g. via API rate
    limiting) to justify that redesign's own risk yet. See README's
    "Current limitations".
+
+   **Update:** feedback from reviewing real inventory output flagged
+   that `stages` doesn't distinguish build-time-only stages from the
+   one that actually ships as the runtime image - a multi-stage
+   build's compiler/build-tool dependencies are reported the same way
+   as its final base image. Noted as a known, deliberately deferred
+   gap (see README's "Current limitations" and `docs/SCHEMA.md`'s
+   "Dockerfile analysis") rather than fixed now, since which stage
+   "ships" isn't always the last one (e.g. a `docker build --target`
+   elsewhere in CI) and inferring that correctly is a bigger change
+   than this feedback pass justifies on its own.
 5. **Kubernetes manifest analysis.** Discovers and parses plain
    Kubernetes YAML manifests, plus OpenShift-specific resources (e.g.
    Routes), found under a top-level `kubernetes/`, `k8s/`, or
@@ -117,6 +128,32 @@ change as earlier increments reveal better next steps.
    unwrapped — no real-world evidence of that convention has been seen
    yet.
 
+   **Update:** feedback from reviewing real inventory output
+   identified two further gaps, both documented (README's "Current
+   limitations", `docs/SCHEMA.md`'s "Kubernetes manifest analysis")
+   rather than fixed now:
+
+   - Resources are never correlated by identity across paths — the
+     same logical `Deployment` defined once in a `base/` directory and
+     patched by a `production` overlay is reported as two independent
+     resource entries with no link between them. Resolving this
+     properly needs an actual overlay-merge concept, which is (6)'s
+     concern (rendering Kustomize overlays), not a quick addition here.
+   - Manifests are read as literal YAML, so a field that is itself a
+     placeholder a later deploy step is meant to replace (e.g. a
+     production overlay's `image: myapp:dev`) is valid YAML and reads
+     as a normal, confirmed value — indistinguishable from an
+     intentional one. Concretely observed: a production overlay
+     referencing a development-tagged image.
+
+   Both gaps are instances of a broader standing limitation worth
+   stating plainly: this inventory describes what's in source control
+   and what's configured for deployment, never what's actually
+   deployed or running. Confirming the latter would mean querying the
+   target runtime itself, which is out of scope for every increment on
+   this roadmap, not just (5) — later increments that derive
+   indicators from configuration (9, 10) inherit this same caveat.
+
 ## Hypothesized next increments
 
 6. **Helm, Kustomize, and ArgoCD support.** Extend (5) to templated/
@@ -125,7 +162,11 @@ change as earlier increments reveal better next steps.
    objects in their own right — each one references a Helm chart or
    Kustomize overlay rather than being one itself, so it needs its own
    handling, not just lumping it in as another overlay format. Both
-   observed directly in real repositories, not hypothesized.
+   observed directly in real repositories, not hypothesized. Resolving
+   (5)'s resource-identity gap (correlating the same logical resource
+   across a base and the overlays that patch it — see (5)'s Update
+   note) belongs here too, since it needs an actual overlay-merge
+   concept this increment is already building.
 7. **CI/CD configuration analysis.** Parse `.gitlab-ci.yml` (and later
    other CI systems) for pipeline structure.
 8. **Dependency extraction.** Extract declared dependencies from the
@@ -169,6 +210,27 @@ change as earlier increments reveal better next steps.
     provider/inventory separation established in increment 1 actually
     holds, so it's more useful once there are a few scanner increments
     to also prove out than if it were done immediately after increment 1.
+15. **Live OpenShift/Kubernetes state correlation.** Query a target
+    OpenShift/Kubernetes cluster's API directly — not just source
+    control — for what's actually deployed and running, and link that
+    back to the configuration already discovered in (5)/(6). This is
+    the increment that would resolve the standing "configured vs.
+    running" limitation flagged throughout (5)'s docs and README's
+    "Current limitations" — identified as the highest-value gap by
+    real-world feedback on the inventory's output.
+
+    Deliberately placed after (6), not next: without overlay rendering
+    and resource-identity correlation across base/overlays, there's no
+    reliable way to know which configured resource a live one
+    corresponds to. It's also a materially bigger step than any
+    increment so far — a new credential type (cluster API access, not
+    GitLab's `read_api`) with a much higher blast radius, since live
+    cluster state can expose actual Secret values and running env vars
+    in a way source control never does. Needs its own explicit security
+    design (RBAC scoping, excluding Secret contents, credential
+    handling matching the GitLab token's env-var-only/never-logged
+    treatment) worked out before implementation starts, not just an
+    extension of (5)'s pattern.
 
 ## Notes on ordering
 
