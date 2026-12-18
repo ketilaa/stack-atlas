@@ -273,14 +273,6 @@ statically import, which Go's result cache can get wrong otherwise (see
   real repositories keep manifests at more than one level at once (a
   Kustomize-style `base/`/`overrides/` layout) rather than evidence
   anywhere being sufficient on its own.
-- Kubernetes resources found at different paths (e.g. a `base/`
-  directory and a `production` overlay that patches it) are recorded
-  independently, with no correlation by identity (matching `kind`/
-  `name`/`namespace`) across them. A single logical component defined
-  once and patched by several overlays is reported as that many
-  separate resource entries — resource counts must not be read as
-  distinct logical components without checking for matching identity
-  across paths first.
 - Ecosystem detection's, Dockerfile discovery's, and Kubernetes
   manifest discovery's fallback searches are all independent of each
   other — for a repository with no evidence at the root for any of
@@ -313,6 +305,14 @@ statically import, which Go's result cache can get wrong otherwise (see
   build's intermediate compiler/build dependencies are reported the
   same way as its final, actually-shipped base image, with nothing
   indicating which stage is the one that ends up running.
+- Kubernetes resources found at different paths (e.g. a `base/`
+  directory and a `production` overlay that patches it) are recorded
+  independently, with no correlation by identity (matching `kind`/
+  `name`/`namespace`) across them. A single logical component defined
+  once and patched by several overlays is reported as that many
+  separate resource entries — resource counts must not be read as
+  distinct logical components without checking for matching identity
+  across paths first.
 - Kubernetes manifest parsing does not render or resolve Helm charts or
   Kustomize overlays — only literal, already-concrete YAML is read; a
   template file that isn't valid standalone YAML (e.g. containing

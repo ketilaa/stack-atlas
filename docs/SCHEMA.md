@@ -313,10 +313,14 @@ a `kubernetes/base/deployment.yaml` and a
 `kubernetes/overrides/production/deployment.yaml` that patches the
 same logical `Deployment` are reported as two independent entries in
 two different manifests' `resources`, matched only in that they
-happen to share a `kind`/`name` - nothing in this schema links them as
-"the same component, patched." Consumers must not treat the number of
-resource entries sharing a `kind`/`name` across paths as the number of
-distinct logical components without correlating identity themselves.
+happen to share a `kind`/`name`/`namespace` - nothing in this schema
+links them as "the same component, patched." (`namespace` matters
+here same as it does for real resource identity: two `Deployment`s
+both named `api`, one in `staging` and one in `production`, are
+different logical components, not the same one patched.) Consumers
+must not treat the number of resource entries sharing a
+`kind`/`name`/`namespace` across paths as the number of distinct
+logical components without correlating identity themselves.
 
 Every `.yaml`/`.yml` file found this way is a candidate. Each candidate
 is parsed as a (possibly multi-document) YAML
