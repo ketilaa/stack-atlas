@@ -48,11 +48,14 @@ reproducible, and traceable to source.
   and exposed ports. Same root-first, bounded-fallback-search pattern
   as ecosystem detection, searched independently — see
   `docs/SCHEMA.md`'s "Dockerfile analysis" section.
-- Parses Kubernetes/OpenShift manifests found under a top-level
-  `kubernetes/`, `k8s/`, or `openshift/` directory, extracting each
-  resource's `apiVersion`/`kind`/`name`/`namespace` and every container
-  image referenced anywhere in its pod spec (generically, not per
-  `kind`) — see `docs/SCHEMA.md`'s "Kubernetes manifest analysis"
+- Parses Kubernetes/OpenShift manifests found anywhere under a
+  top-level `kubernetes/`, `k8s/`, or `openshift/` directory — not just
+  files directly inside it, but also its subdirectories (e.g. a
+  Kustomize-style `base/`/`overrides/` layout), descending as deep as
+  evidence exists rather than stopping at the first match — extracting
+  each resource's `apiVersion`/`kind`/`name`/`namespace` and every
+  container image referenced anywhere in its pod spec (generically, not
+  per `kind`) — see `docs/SCHEMA.md`'s "Kubernetes manifest analysis"
   section.
 - Writes a versioned, structured JSON inventory (see `docs/SCHEMA.md`).
 - Reports collection failures (authentication, network, API errors)
@@ -252,21 +255,30 @@ statically import, which Go's result cache can get wrong otherwise (see
   only structure (names/paths/types) and ecosystem markers' presence
   are discovered, never a marker file's actual contents.
 - Structure discovery itself (`top_level_entries`) is top-level only,
-  not recursive. Ecosystem detection and Dockerfile discovery can each
-  look deeper than that (an adaptive, bounded fallback search), but
-  only as far as they need to find evidence — each stops as soon as it
-  does, so a repo with multiple components at different depths won't
-  necessarily have all of them detected. Kubernetes manifest discovery
-  does not have this fallback: it only looks inside a top-level
-  `kubernetes/`/`k8s/`/`openshift/` directory, not nested ones, since
-  (unlike the other two detectors) no real-world evidence has yet shown
-  manifests living deeper than that.
-- Ecosystem detection's and Dockerfile discovery's fallback searches
-  are independent of each other — for a repository with no evidence at
-  the root for either, both end up walking the same subdirectories
-  separately rather than sharing one combined walk. Accepted for now
-  as the cost of keeping the two decoupled; worth revisiting if a third
-  detector needing the same pattern shows up.
+  not recursive. Ecosystem detection, Dockerfile discovery, and
+  Kubernetes manifest discovery can each look deeper than that (an
+  adaptive, bounded fallback search), but they don't all search the
+  same way: ecosystem/Dockerfile detection stops as soon as it finds
+  one piece of evidence anywhere, so a repo with multiple components at
+  different depths won't necessarily have all of them detected.
+  Kubernetes manifest discovery, once it finds a `kubernetes/`/`k8s/`/
+  `openshift/` directory, instead keeps descending through *all* of
+  that directory's own subdirectories within the search bound, since
+  real repositories keep manifests at more than one level at once (a
+  Kustomize-style `base/`/`overrides/` layout) rather than evidence
+  anywhere being sufficient on its own.
+- Ecosystem detection's, Dockerfile discovery's, and Kubernetes
+  manifest discovery's fallback searches are all independent of each
+  other — for a repository with no evidence at the root for any of
+  them, each one ends up walking the same subdirectories separately
+  rather than sharing one combined walk. A third detector needing the
+  same pattern (the condition previously named as the trigger to
+  revisit this) has now shown up; still accepted for now, since a
+  combined walk would need to reconcile two different stopping rules
+  (stop at first match vs. collect everything) into one pass, and that
+  redesign hasn't been shown to be worth its own risk yet — revisit if
+  it's ever shown to matter in practice (e.g. API rate limiting on a
+  real instance).
 - Structure, ecosystem-detection, Dockerfile, and Kubernetes-manifest
   fetches all run one repository at a time, sequentially — on an
   instance with hundreds of repositories, total run time scales with
@@ -293,6 +305,15 @@ statically import, which Go's result cache can get wrong otherwise (see
   not unwrapped into their own entries. Not yet implemented because no
   real-world evidence has shown this convention in use; revisit once it
   does.
+- Kubernetes manifest discovery's subdirectory descent skips `vendor/`
+  and `node_modules/` directories, the same exclusion ecosystem/
+  Dockerfile detection use to avoid false-positive ecosystem evidence
+  from a vendored dependency's own manifest. That original reasoning
+  doesn't obviously apply to Kubernetes manifests (a vendored Helm
+  chart's rendered output under `vendor/` could be real evidence), but
+  it's reused as-is rather than special-cased, since no real-world
+  evidence has shown manifests actually living under a `vendor/`-named
+  directory; revisit if that changes.
 - No CI/CD parsing, dependency extraction, or security indicators yet.
 - Only one Git provider's worth of behavior exists today, so the
   provider/inventory separation is informed by a single example and may

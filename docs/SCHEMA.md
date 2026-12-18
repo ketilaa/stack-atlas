@@ -275,19 +275,32 @@ like `structure_error`/`ecosystem_detection_error`'s own short-circuit.
 
 ### Kubernetes manifest analysis
 
-Manifest discovery looks only at top-level directories named
-`kubernetes`, `k8s`, or `openshift` — all three are treated as
-equivalent evidence of the same thing, since OpenShift manifests are
-ordinary Kubernetes-shaped YAML. Unlike ecosystem/Dockerfile detection,
-there is currently no bounded-descent fallback into nested
-subdirectories: real-world evidence for those two detectors showed
-nesting, but no equivalent evidence has yet justified the same for
-Kubernetes manifests. This is a scope decision, not a technical
-limitation, and may be revisited the same way the other two detectors'
-fallback search was added once real nesting evidence appears.
+Manifest discovery looks at top-level directories named `kubernetes`,
+`k8s`, or `openshift` — all three are treated as equivalent evidence of
+the same thing, since OpenShift manifests are ordinary
+Kubernetes-shaped YAML — and then descends into every one of those
+directories' own subdirectories via the same adaptive, bounded walk
+ecosystem/Dockerfile detection use (see "Ecosystem detection"), bounded
+the same way. The difference from those two detectors: this walk never
+stops at the first subdirectory with evidence. Real repositories keep a
+directory's own manifest (e.g. `kubernetes/service.yaml`) alongside
+`base/`/`overrides/` children that each hold more manifests - a real
+Kustomize-style layout - so finding evidence at one level must not stop
+the search from also finding evidence at another. Every subdirectory
+within the bound is visited and contributes its own `.yaml`/`.yml`
+candidates, however many levels deep that takes - the walk also stops
+once it has accumulated too many total candidates across every
+directory it has visited, the same "unknown, not confirmed absent"
+outcome as hitting the directory-visit bound. Like every other
+fallback search, this descent skips `vendor`/`node_modules`
+directories too; that exclusion's original purpose (avoiding a
+false-positive ecosystem from a vendored dependency's own manifest)
+doesn't obviously apply to Kubernetes manifests, but it's reused as-is
+since no real-world evidence has shown manifests living under a
+`vendor/`-named directory - revisit if that changes.
 
-Every `.yaml`/`.yml` file directly inside a matching directory is a
-candidate. Each candidate is parsed as a (possibly multi-document) YAML
+Every `.yaml`/`.yml` file found this way is a candidate. Each candidate
+is parsed as a (possibly multi-document) YAML
 stream; a document is only treated as a Kubernetes/OpenShift resource
 if it has both `apiVersion` and `kind` set — a document missing either
 (e.g. a Helm chart's `values.yaml`, or an unresolved Helm template that

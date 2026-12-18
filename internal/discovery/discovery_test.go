@@ -1214,6 +1214,172 @@ func TestRun_MatchesK8sAndOpenShiftDirectoryNames(t *testing.T) {
 	}
 }
 
+func TestRun_KubernetesManifestsFoundAtMultipleLevelsWithinKubernetesDirectory(t *testing.T) {
+	// A real-world Kustomize-style layout: kubernetes/ holds its own
+	// service.yaml directly, alongside base/ and overrides/ children
+	// that each hold more manifests. Unlike ecosystem/Dockerfile
+	// detection's "stop at the first match" search, evidence here can
+	// legitimately exist at more than one level at once, so finding
+	// kubernetes/service.yaml must not stop the walk from also finding
+	// base/ and overrides/'s own files.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusOK)
+			switch {
+			case strings.Contains(r.URL.Path, "kubernetes/service.yaml"):
+				w.Write([]byte("apiVersion: v1\nkind: Service\nmetadata:\n  name: svc\n"))
+			case strings.Contains(r.URL.Path, "kubernetes/base/deployment.yaml"):
+				w.Write([]byte("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\n"))
+			case strings.Contains(r.URL.Path, "kubernetes/overrides/service-override.yaml"):
+				w.Write([]byte("apiVersion: v1\nkind: Service\nmetadata:\n  name: svc-override\n"))
+			default:
+				t.Errorf("unexpected file request: %s", r.URL.Path)
+			}
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"}]`))
+			case "kubernetes":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"b","name":"service.yaml","type":"blob","path":"kubernetes/service.yaml"},{"id":"c","name":"base","type":"tree","path":"kubernetes/base"},{"id":"d","name":"overrides","type":"tree","path":"kubernetes/overrides"}]`))
+			case "kubernetes/base":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"e","name":"deployment.yaml","type":"blob","path":"kubernetes/base/deployment.yaml"}]`))
+			case "kubernetes/overrides":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"f","name":"service-override.yaml","type":"blob","path":"kubernetes/overrides/service-override.yaml"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if repo.KubernetesAnalysisError != "" {
+		t.Fatalf("KubernetesAnalysisError = %q, want empty", repo.KubernetesAnalysisError)
+	}
+	if len(repo.KubernetesManifests) != 3 {
+		t.Fatalf("got %d manifests, want 3 (kubernetes/service.yaml, plus base/ and overrides/'s own files): %+v", len(repo.KubernetesManifests), repo.KubernetesManifests)
+	}
+	var paths []string
+	for _, m := range repo.KubernetesManifests {
+		paths = append(paths, m.Path)
+	}
+	want := []string{"kubernetes/base/deployment.yaml", "kubernetes/overrides/service-override.yaml", "kubernetes/service.yaml"}
+	for i, w := range want {
+		if paths[i] != w {
+			t.Errorf("KubernetesManifests[%d].Path = %q, want %q (sorted order) - got paths %v", i, paths[i], w, paths)
+		}
+	}
+}
+
+func TestRun_KubernetesManifestDescendsMultipleLevelsIntoSubdirectories(t *testing.T) {
+	// Confirms the descent isn't hardcoded to one extra level - a
+	// manifest nested two levels inside kubernetes/ (e.g.
+	// overrides/prod/) must still be found.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("apiVersion: v1\nkind: Service\nmetadata:\n  name: prod-svc\n"))
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"}]`))
+			case "kubernetes":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"b","name":"overrides","type":"tree","path":"kubernetes/overrides"}]`))
+			case "kubernetes/overrides":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"c","name":"prod","type":"tree","path":"kubernetes/overrides/prod"}]`))
+			case "kubernetes/overrides/prod":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"d","name":"service.yaml","type":"blob","path":"kubernetes/overrides/prod/service.yaml"}]`))
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.KubernetesManifests) != 1 || repo.KubernetesManifests[0].Path != "kubernetes/overrides/prod/service.yaml" {
+		t.Fatalf("KubernetesManifests = %+v, want a single kubernetes/overrides/prod/service.yaml entry", repo.KubernetesManifests)
+	}
+}
+
+func TestRun_KubernetesManifestsFoundButIncompleteWalkStillReportsError(t *testing.T) {
+	// kubernetes/ has its own service.yaml (found immediately) and a
+	// sibling subdirectory "flaky" that fails to list. Unlike a known
+	// candidate's content fetch failing (where partial success elsewhere
+	// is reported without an error, since the missing evidence is a
+	// single known file), an incomplete subdirectory walk means there
+	// may be manifests this search never even discovered candidates for
+	// - that uncertainty must survive even though service.yaml was
+	// found, not get silently dropped just because *something* was
+	// found.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("apiVersion: v1\nkind: Service\nmetadata:\n  name: svc\n"))
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"}]`))
+			case "kubernetes":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"b","name":"service.yaml","type":"blob","path":"kubernetes/service.yaml"},{"id":"c","name":"flaky","type":"tree","path":"kubernetes/flaky"}]`))
+			case "kubernetes/flaky":
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.KubernetesManifests) != 1 || repo.KubernetesManifests[0].Path != "kubernetes/service.yaml" {
+		t.Fatalf("KubernetesManifests = %+v, want the one manifest that was actually found", repo.KubernetesManifests)
+	}
+	if repo.KubernetesAnalysisError == "" {
+		t.Error("KubernetesAnalysisError is empty, want it set - the flaky/ subdirectory was never fully explored, so there may be more manifests this search never discovered")
+	}
+}
+
 func TestRun_NonManifestYAMLFileSilentlySkipped(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

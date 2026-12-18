@@ -100,6 +100,19 @@ step — but that's a narrow judgment call for whoever merges, not a
 blanket exemption for anything labeled "docs-only" (this very process
 doc was itself docs-only, and the review still found real issues).
 
+**Once the review-and-fix cycle is actually done, go back and update
+the PR description's own checklist** (check the agentic-review item,
+replacing "pending" wording with what actually happened) — don't leave
+it saying "pending" on a PR that's otherwise ready for human review.
+This has been missed twice in practice (PRs #9 and #10 both sat with a
+stale/malformed checkbox after the review was already complete and
+addressed), so treat updating the PR description as the last step of
+the review cycle itself, not an optional afterthought. If a review step
+in this checklist can't realistically be followed up on for some PR,
+remove that checklist line rather than leave it permanently unchecked
+— an unchecked box should mean "not done yet," not "we don't track
+this."
+
 ## Human review and merge
 
 A human reviews the diff plus the agentic review's comments, weighing
