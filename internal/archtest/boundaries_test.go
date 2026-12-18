@@ -106,4 +106,20 @@ func TestModuleBoundaries(t *testing.T) {
 			t.Errorf("%s must stay pure (no provider I/O), but imports: %v", detectPkg, hits)
 		}
 	}
+
+	// sigs.k8s.io/kustomize/api is a deliberate, scoped exception to
+	// this project's minimal-dependencies bar (see CLAUDE.md principle
+	// 6) - hand-rolling its strategic-merge/JSON6902 semantics would
+	// risk silently-wrong merged output. Confining the import to one
+	// package keeps that exception's blast radius visible and checked,
+	// rather than letting it spread unnoticed.
+	const kustomizeImportPrefix = "sigs.k8s.io/kustomize"
+	for path, p := range pkgs {
+		if path == detectPkg {
+			continue
+		}
+		if hits := forbidden(p.Imports, kustomizeImportPrefix); len(hits) > 0 {
+			t.Errorf("%s must not import the kustomize library (only %s may), but imports: %v", path, detectPkg, hits)
+		}
+	}
 }
