@@ -154,19 +154,56 @@ change as earlier increments reveal better next steps.
    this roadmap, not just (5) — later increments that derive
    indicators from configuration (9, 10) inherit this same caveat.
 
+   **Update:** (6)'s first slice (below) now renders Kustomize
+   overlays, which resolves the valid-but-placeholder-value half of
+   this gap for Kustomize-rendered overlays specifically (a
+   `patchesStrategicMerge`/`patches` override is applied, so the final
+   value is what's reported). The resource-identity-correlation half
+   remains open — see (6)'s own deferred note.
+6. **Kustomize overlay rendering (first slice).** Resolves a
+   kustomization file's `resources`/`patchesStrategicMerge`/`patches`
+   fields (including nested bases, transitively) into final, post-patch
+   resources, via `sigs.k8s.io/kustomize/api` rather than hand-rolled
+   merge logic — a deliberate, scoped dependency exception (see
+   CLAUDE.md principle 6), confined to `internal/detect` by a dedicated
+   `internal/archtest` rule (verified RED/GREEN while implementing: a
+   temporary violating import was confirmed caught, then reverted).
+   Each kustomization file found (a base *and* any overlay that
+   references it, independently) is rendered on its own. Confirmed
+   end-to-end against the concrete "production overlay references a
+   dev-tagged image" finding from real-world feedback that prompted
+   this increment — the patched value is now what's reported, with
+   provenance (`source_paths`) tracing back to every contributing file.
+   See `docs/SCHEMA.md`'s "Kustomize overlay rendering" section.
+
+   Fails closed on any unresolvable reference — never a partial
+   render — and refuses to resolve anything that looks like a remote
+   (non-repository) reference. This isn't a theoretical precaution:
+   confirmed against the vendored library's own source that
+   kustomize's loader will actually clone a real git repository to a
+   real temp directory on disk for a reference like that, regardless
+   of what filesystem is otherwise used to render the rest of the
+   kustomization — so the guard lives in `internal/discovery`, before
+   any such reference is ever fetched or included, not left to the
+   library's own sandboxing.
+
+   Known, deliberately deferred: this does not merge a base and the
+   overlays that patch it into one cross-overlay fact — each
+   kustomization is rendered standalone, so (5)'s resource-identity gap
+   is only partially addressed (a consumer can correlate by matching
+   `kind`/`name`/`namespace` across entries themselves; the schema
+   doesn't do it for them). Helm chart rendering, Kustomize generators
+   (`configMapGenerator`/`secretGenerator`) and other transformers
+   (`images`/`replicas`/`namePrefix`/…), and ArgoCD `Application`
+   manifests are all still open — later slices of this same increment.
+   `source_paths`' patch-file attribution is also an approximation,
+   not exact: kustomize's own provenance tracking records which
+   kustomization file *configured* a patch, not which specific patch
+   file was responsible, so a kustomization declaring multiple patches
+   targeting different resources can over-attribute.
+
 ## Hypothesized next increments
 
-6. **Helm, Kustomize, and ArgoCD support.** Extend (5) to templated/
-   overlay deployment configuration (Helm, Kustomize), plus parsing
-   ArgoCD `Application` manifests (`argocd/`) as GitOps orchestration
-   objects in their own right — each one references a Helm chart or
-   Kustomize overlay rather than being one itself, so it needs its own
-   handling, not just lumping it in as another overlay format. Both
-   observed directly in real repositories, not hypothesized. Resolving
-   (5)'s resource-identity gap (correlating the same logical resource
-   across a base and the overlays that patch it — see (5)'s Update
-   note) belongs here too, since it needs an actual overlay-merge
-   concept this increment is already building.
 7. **CI/CD configuration analysis.** Parse `.gitlab-ci.yml` (and later
    other CI systems) for pipeline structure.
 8. **Dependency extraction.** Extract declared dependencies from the
@@ -219,10 +256,12 @@ change as earlier increments reveal better next steps.
     "Current limitations" — identified as the highest-value gap by
     real-world feedback on the inventory's output.
 
-    Deliberately placed after (6), not next: without overlay rendering
-    and resource-identity correlation across base/overlays, there's no
-    reliable way to know which configured resource a live one
-    corresponds to. It's also a materially bigger step than any
+    Deliberately placed after (6) completes, not next: (6)'s first
+    slice renders overlay patches, but still doesn't merge a base and
+    the overlays that patch it into one cross-overlay fact (see (6)'s
+    own deferred note) — without that resource-identity correlation,
+    there's no reliable way to know which configured resource a live
+    one corresponds to. It's also a materially bigger step than any
     increment so far — a new credential type (cluster API access, not
     GitLab's `read_api`) with a much higher blast radius, since live
     cluster state can expose actual Secret values and running env vars
@@ -230,7 +269,7 @@ change as earlier increments reveal better next steps.
     design (RBAC scoping, excluding Secret contents, credential
     handling matching the GitLab token's env-var-only/never-logged
     treatment) worked out before implementation starts, not just an
-    extension of (5)'s pattern.
+    extension of (5)/(6)'s pattern.
 
 ## Notes on ordering
 

@@ -55,6 +55,24 @@ incompatible changes can be detected by consumers.
             }
           ]
         }
+      ],
+      "kustomize_overlays": [
+        {
+          "path": "kubernetes/overlays/production/kustomization.yaml",
+          "resources": [
+            {
+              "api_version": "apps/v1",
+              "kind": "Deployment",
+              "name": "payments-service",
+              "namespace": "prod",
+              "images": ["gitlab.example.com:5050/platform/payments-service:1.2.3"],
+              "source_paths": [
+                "kubernetes/base/deployment.yaml",
+                "kubernetes/overlays/production/image-patch.yaml"
+              ]
+            }
+          ]
+        }
       ]
     },
     {
@@ -69,7 +87,8 @@ incompatible changes can be detected by consumers.
       "top_level_entries": [],
       "ecosystems": [],
       "dockerfiles": [],
-      "kubernetes_manifests": []
+      "kubernetes_manifests": [],
+      "kustomize_overlays": []
     },
     {
       "provider": "gitlab",
@@ -87,7 +106,9 @@ incompatible changes can be detected by consumers.
       "dockerfiles": [],
       "dockerfile_analysis_error": "gitlab: API request failed with status 404",
       "kubernetes_manifests": [],
-      "kubernetes_analysis_error": "gitlab: API request failed with status 404"
+      "kubernetes_analysis_error": "gitlab: API request failed with status 404",
+      "kustomize_overlays": [],
+      "kustomize_analysis_error": "gitlab: API request failed with status 404"
     },
     {
       "provider": "gitlab",
@@ -105,7 +126,8 @@ incompatible changes can be detected by consumers.
         { "name": "jvm", "evidence": ["backend/src/pom.xml"] }
       ],
       "dockerfiles": [],
-      "kubernetes_manifests": []
+      "kubernetes_manifests": [],
+      "kustomize_overlays": []
     }
   ]
 }
@@ -143,6 +165,8 @@ incompatible changes can be detected by consumers.
 | `dockerfile_analysis_error` | string | Present only if a Dockerfile was found but its content couldn't be fetched or read. Omitted on success, including when there's genuinely no Dockerfile at the root. |
 | `kubernetes_manifests` | array  | Parsed Kubernetes/OpenShift manifests found under a top-level `kubernetes/`, `k8s/`, or `openshift/` directory. Always present (an empty array when none were found). |
 | `kubernetes_analysis_error` | string | Present only if a manifest directory was found but a file inside it couldn't be listed, fetched, or read. Omitted on success, including when there's genuinely no such directory. |
+| `kustomize_overlays`  | array   | Rendered Kustomize overlays found under the same `kubernetes/`/`k8s/`/`openshift/` directories as `kubernetes_manifests`. Always present (an empty array when no kustomization file was found). |
+| `kustomize_analysis_error` | string | Present only if a kustomization file was found but it, or any file its graph transitively references, couldn't be resolved or rendered - see "Kustomize overlay rendering" below for exactly what that covers. Omitted on success, including when there's genuinely no kustomization file. |
 
 ### Top-level entry fields
 
@@ -375,6 +399,99 @@ pointless fetch with no reliable file list to search. An authentication
 failure stops analysis immediately and is treated as systemic, exactly
 like the other detectors' own short-circuit.
 
+### Kustomize overlay fields
+
+| Field       | Type   | Description                                                              |
+|-------------|--------|----------------------------------------------------------------------------|
+| `path`      | string | Path of the kustomization file (`kustomization.yaml`, `kustomization.yml`, or `Kustomization`) this overlay was rendered from. |
+| `resources` | array  | One entry per resource in the kustomization's final, rendered output, **in the rendered document's own order** - the same "meaningful order, not sorted" treatment as a Dockerfile's `stages` or a Kubernetes manifest's `resources`. |
+
+### Kustomize resource fields
+
+Every field a [Kubernetes resource](#kubernetes-resource-fields) has
+(`api_version`/`kind`/`name`/`namespace`/`images`), plus:
+
+| Field          | Type     | Description                                                              |
+|----------------|----------|---------------------------------------------------------------------------|
+| `source_paths` | string[] | Every manifest/patch file (never the kustomization file itself) that contributed to this resource's final content, sorted. Never empty - see "Kustomize overlay rendering" below for what this does and doesn't guarantee. |
+
+Unlike a plain `kubernetes_manifests` entry (literal, unpatched YAML),
+a Kustomize resource's field values - `images` in particular - are the
+*post-patch* values: if an overlay's `patchesStrategicMerge` changes a
+base manifest's image tag, `images` reflects the overlay's value, not
+the base's.
+
+### Kustomize overlay rendering
+
+Kustomize overlay rendering uses the same directory convention and
+descent as Kubernetes manifest analysis: every `kubernetes`/`k8s`/
+`openshift` directory, and all of its subdirectories within the same
+bound, is searched for a kustomization file (see "Kubernetes manifest
+analysis" above). Each kustomization file found - a base *and* any
+overlay that references it, independently - is rendered on its own via
+[`sigs.k8s.io/kustomize/api`](https://pkg.go.dev/sigs.k8s.io/kustomize/api),
+resolving its `resources`/`patchesStrategicMerge`/`patches` fields
+(including nested bases, transitively) rather than hand-rolling patch
+merge semantics.
+
+**This does not merge a base and the overlays that patch it into one
+cross-overlay fact.** A `kubernetes/base/kustomization.yaml` and a
+`kubernetes/overlays/production/kustomization.yaml` that references it
+both appear as their own independent `kustomize_overlays` entries - the
+base's entry shows its own unpatched values, the overlay's entry shows
+the patched ones. A consumer comparing the two (matching
+`kind`/`name`/`namespace`) can see exactly what an overlay changed;
+unifying that into one merged fact is a later increment's concern.
+
+**Fail-closed contract:** unlike every other detector in this schema,
+a Kustomize render never produces a partial result. If any file the
+kustomization's graph references can't be fetched, if the YAML itself
+is invalid, or if any reference looks like it points outside the
+repository (an absolute path, a URL, or a remote-repository form like
+`github.com/org/repo//path?ref=branch`), the *entire* candidate is
+dropped and `kustomize_analysis_error` is set - never a resource
+rendered from an incomplete patch set. This is a deliberate asymmetry
+with `kubernetes_manifests`' own partial-failure handling (where
+candidates that succeed are still reported even if others fail): an
+under-patched resource that looks fully resolved is a worse fact than
+no rendered fact at all, since nothing distinguishes it from a
+correctly-resolved one. One candidate's failure is still recorded
+without aborting other candidates in the same repository - a partial
+*list* of overlays is fine, a partial *single* overlay never is.
+
+A remote-looking reference is refused outright, not merely skipped:
+confirmed against the vendored library's own source, kustomize's
+loader will actually clone a real git repository to a real temp
+directory on disk for a reference like this, regardless of what
+filesystem is otherwise used to render the rest of the kustomization -
+Stack Atlas never lets a reference like that reach the renderer at
+all, since this project's resource and credential handling never
+performs I/O a collected repository's own content didn't explicitly
+authorize.
+
+`source_paths`' patch-file attribution has a known precision limit:
+kustomize's own provenance tracking records which kustomization file
+*configured* a patch, not which specific patch file was responsible,
+so `source_paths` attributes every patch file the configuring
+kustomization declares. For the common case of one patch per
+kustomization this is exact; a kustomization declaring multiple
+patches targeting different resources will over-attribute (list a
+patch file that didn't actually touch a given resource). Documented as
+a known limitation rather than hand-rolling per-patch tracking
+ourselves, which would partly defeat the point of using the real
+library for merge semantics.
+
+Not supported in this slice, deliberately deferred: Helm chart
+rendering, Kustomize generators (`configMapGenerator`,
+`secretGenerator`) and other transformers (`images`, `replicas`,
+`namePrefix`, …), and ArgoCD `Application` manifests - see
+`docs/ROADMAP.md`'s increment 6.
+
+Like every other detector here, resources and images recorded this way
+describe what is *configured* for deployment, never what is actually
+deployed or running - the same caveat "Kubernetes manifest analysis"
+states above.
+
 ### Empty repositories
 
 A repository with no commits yet has no default branch. Stack Atlas
@@ -399,17 +516,20 @@ identical between runs, including ordering: `repositories` is sorted by
 `provider_id`, each repository's `top_level_entries` is sorted by
 `path`, `ecosystems` is sorted by `name` (with each ecosystem's
 `evidence` sorted too), `dockerfiles` is sorted by `path` (with
-each Dockerfile's `exposed_ports` sorted too), and `kubernetes_manifests`
+each Dockerfile's `exposed_ports` sorted too), `kubernetes_manifests`
 is sorted by `path` (with each manifest's `resources[].images` sorted
-too) — none of these rely on whatever order the provider's API happened
-to return results in (GitLab's tree API in particular documents no
-guaranteed stable order). The deliberate exceptions are a Dockerfile's
-`stages` and a Kubernetes manifest's `resources`: both orders are the
-file's own meaningful sequence (a build order, a document order), not
-an artifact of API response order, so reordering either would destroy
-real information rather than protect against noise. This is what makes
-two inventory snapshots diffable: an unrelated reordering in the
-provider's response never shows up as a spurious change.
+too), and `kustomize_overlays` is sorted by `path` (with each rendered
+resource's `images` and `source_paths` sorted too) — none of these
+rely on whatever order the provider's API happened to return results
+in (GitLab's tree API in particular documents no guaranteed stable
+order). The deliberate exceptions are a Dockerfile's `stages`, a
+Kubernetes manifest's `resources`, and a Kustomize overlay's
+`resources`: all three orders are the file's own meaningful sequence
+(a build order, a document order, a rendered-output order), not an
+artifact of API response order, so reordering any of them would
+destroy real information rather than protect against noise. This is
+what makes two inventory snapshots diffable: an unrelated reordering
+in the provider's response never shows up as a spurious change.
 
 ## Partial and failed collection
 
@@ -426,14 +546,17 @@ result rather than always being empty.
 This schema deliberately only models what's been collected so far:
 repository identity/metadata (increment 1), top-level repository
 structure (increment 2), detected build/language ecosystems
-(increment 3), parsed Dockerfiles (increment 4), and parsed
-Kubernetes/OpenShift manifests (increment 5). It is expected to grow
-additive fields (e.g. dependency facts) in later increments without
-requiring a schema version bump, as long as existing fields keep their
-meaning. A breaking change (renaming or removing a field, changing its
-type or semantics) will bump `schema_version`. `dockerfiles` and
-`kubernetes_manifests` are themselves examples of the pattern
-continuing: both read `top_level_entries` as evidence rather than
-re-fetching repository structure on their own, and later increments
-are expected to keep reading `ecosystems`/`dockerfiles`/
-`kubernetes_manifests`/`top_level_entries` the same way.
+(increment 3), parsed Dockerfiles (increment 4), parsed
+Kubernetes/OpenShift manifests (increment 5), and rendered Kustomize
+overlays (increment 6, first slice). It is expected to grow additive
+fields (e.g. dependency facts) in later increments without requiring a
+schema version bump, as long as existing fields keep their meaning. A
+breaking change (renaming or removing a field, changing its type or
+semantics) will bump `schema_version`. `dockerfiles`,
+`kubernetes_manifests`, and `kustomize_overlays` are themselves
+examples of the pattern continuing: all three read `top_level_entries`
+(and, for `kustomize_overlays`, `kubernetes_manifests`' same directory
+convention) as evidence rather than re-fetching repository structure
+on their own, and later increments are expected to keep reading
+`ecosystems`/`dockerfiles`/`kubernetes_manifests`/`kustomize_overlays`/
+`top_level_entries` the same way.

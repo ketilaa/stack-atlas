@@ -76,6 +76,8 @@ type Repository struct {
 	DockerfileAnalysisError string               `json:"dockerfile_analysis_error,omitempty"`
 	KubernetesManifests     []KubernetesManifest `json:"kubernetes_manifests"`
 	KubernetesAnalysisError string               `json:"kubernetes_analysis_error,omitempty"`
+	KustomizeOverlays       []KustomizeOverlay   `json:"kustomize_overlays"`
+	KustomizeAnalysisError  string               `json:"kustomize_analysis_error,omitempty"`
 }
 
 // Entry is a single top-level repository entry, normalized to a
@@ -140,6 +142,42 @@ type KubernetesResource struct {
 	Images     []string `json:"images"`
 }
 
+// KustomizeOverlay is one discovered kustomization.yaml/.yml/
+// Kustomization file (found the same way KubernetesManifests are - a
+// top-level kubernetes/k8s/openshift directory and its subdirectories),
+// rendered standalone by resolving its own resources/bases and
+// applying any patchesStrategicMerge/patches it declares, transitively.
+// Path is the kustomization file itself.
+//
+// A base directory that is also referenced by an overlay still gets
+// its own independent KustomizeOverlay entry here (rendered with no
+// patches applied) - this does not merge a base and the overlays that
+// patch it into one cross-overlay fact. A consumer comparing a base's
+// entry against an overlay's entry that references it (matching
+// Kind/Name/Namespace) can see what that overlay changed; unifying
+// that into a single merged fact is a later increment's concern.
+type KustomizeOverlay struct {
+	Path      string              `json:"path"`
+	Resources []KustomizeResource `json:"resources"`
+}
+
+// KustomizeResource is one resource in a KustomizeOverlay's final,
+// rendered output. Unlike KubernetesResource (literal, unpatched YAML),
+// its field values are the post-patch values - e.g. Images reflects a
+// patchesStrategicMerge's overridden tag, not the base manifest's own
+// literal value.
+//
+// SourcePaths is mandatory provenance: every manifest/patch file
+// (never the kustomization file itself) that contributed to this
+// resource's final content, sorted. A KustomizeResource is never
+// produced without it - evidence with no traceable source would
+// violate this project's provenance requirement for every collected
+// fact.
+type KustomizeResource struct {
+	KubernetesResource
+	SourcePaths []string `json:"source_paths"`
+}
+
 // Document is the top-level, versioned inventory output.
 type Document struct {
 	SchemaVersion string       `json:"schema_version"`
@@ -196,6 +234,20 @@ func NewDocument(provider, instanceURL string, collectedAt time.Time, repos []Re
 			manifests[j].Resources = resources
 		}
 		sorted[i].KubernetesManifests = manifests
+
+		overlays := sortedCopy(sorted[i].KustomizeOverlays, func(a, b KustomizeOverlay) bool { return a.Path < b.Path })
+		for j := range overlays {
+			// Resources are deliberately not sorted - same reasoning as
+			// KubernetesManifest.Resources above: this is the rendered
+			// document's own meaningful order.
+			resources := unsortedCopy(overlays[j].Resources)
+			for k := range resources {
+				resources[k].Images = sortedCopy(resources[k].Images, func(a, b string) bool { return a < b })
+				resources[k].SourcePaths = sortedCopy(resources[k].SourcePaths, func(a, b string) bool { return a < b })
+			}
+			overlays[j].Resources = resources
+		}
+		sorted[i].KustomizeOverlays = overlays
 	}
 	sort.Slice(sorted, func(i, j int) bool {
 		return providerIDLess(sorted[i].ProviderID, sorted[j].ProviderID)
