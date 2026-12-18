@@ -304,24 +304,27 @@ statically import, which Go's result cache can get wrong otherwise (see
   real repositories keep manifests at more than one level at once (a
   Kustomize-style `base/`/`overrides/` layout) rather than evidence
   anywhere being sufficient on its own.
-- Ecosystem detection's, Dockerfile discovery's, and Kubernetes
-  manifest discovery's fallback searches are all independent of each
-  other — for a repository with no evidence at the root for any of
-  them, each one ends up walking the same subdirectories separately
-  rather than sharing one combined walk. A third detector needing the
-  same pattern (the condition previously named as the trigger to
-  revisit this) has now shown up; still accepted for now, since a
-  combined walk would need to reconcile two different stopping rules
-  (stop at first match vs. collect everything) into one pass, and that
-  redesign hasn't been shown to be worth its own risk yet — revisit if
-  it's ever shown to matter in practice (e.g. API rate limiting on a
-  real instance).
-- Structure, ecosystem-detection, Dockerfile, and Kubernetes-manifest
-  fetches all run one repository at a time, sequentially — on an
-  instance with hundreds of repositories, total run time scales with
-  repository count. Not optimized yet since it hasn't been shown to be
-  a real bottleneck; a bulk/concurrent fetch is a candidate if it
-  becomes one.
+- Ecosystem detection's, Dockerfile discovery's, Kubernetes manifest
+  discovery's, and Kustomize overlay discovery's fallback searches are
+  all independent of each other — for a repository with no evidence at
+  the root for any of them, each one ends up walking the same
+  subdirectories separately rather than sharing one combined walk. A
+  third detector needing the same pattern (the condition previously
+  named as the trigger to revisit this) showed up with Kubernetes
+  manifest discovery; a fourth (Kustomize) has now joined it, walking
+  the identical `kubernetes/`/`k8s/`/`openshift/` subtree a second time
+  just to find kustomization files instead of plain manifests. Still
+  accepted for now, since a combined walk would need to reconcile two
+  different stopping rules (stop at first match vs. collect everything)
+  into one pass, and that redesign hasn't been shown to be worth its
+  own risk yet — revisit if it's ever shown to matter in practice (e.g.
+  API rate limiting on a real instance).
+- Structure, ecosystem-detection, Dockerfile, Kubernetes-manifest, and
+  Kustomize-overlay fetches all run one repository at a time,
+  sequentially — on an instance with hundreds of repositories, total
+  run time scales with repository count. Not optimized yet since it
+  hasn't been shown to be a real bottleneck; a bulk/concurrent fetch is
+  a candidate if it becomes one.
 - Ecosystem detection is filename-based presence detection only (does a
   known marker file exist), not content parsing — no dependency
   extraction from `go.mod`/`package.json`/etc. yet, and Maven/Gradle

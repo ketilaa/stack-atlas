@@ -79,6 +79,34 @@ spec:
         image: myapp:1.0.0
 `
 
+func TestRun_RendersKustomizationWithJSONResourceFile(t *testing.T) {
+	// Kustomize accepts JSON-formatted resource files, not just YAML -
+	// a resources: entry ending in .json must be fetched as a plain
+	// file, not mistaken for a directory reference to a nested base.
+	server := newKustomizeTestServer(t,
+		map[string]string{
+			"":           `[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"}]`,
+			"kubernetes": `[{"id":"b","name":"kustomization.yaml","type":"blob","path":"kubernetes/kustomization.yaml"},{"id":"c","name":"deployment.json","type":"blob","path":"kubernetes/deployment.json"}]`,
+		},
+		map[string][]byte{
+			"kubernetes/kustomization.yaml": []byte("resources:\n- deployment.json\n"),
+			"kubernetes/deployment.json":    []byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"api"}}`),
+		},
+	)
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if repo.KustomizeAnalysisError != "" {
+		t.Fatalf("KustomizeAnalysisError = %q, want empty - deployment.json is a valid resource file, not a directory", repo.KustomizeAnalysisError)
+	}
+	if len(repo.KustomizeOverlays) != 1 || len(repo.KustomizeOverlays[0].Resources) != 1 || repo.KustomizeOverlays[0].Resources[0].Name != "api" {
+		t.Fatalf("KustomizeOverlays = %+v, want a single Deployment/api rendered from the JSON resource file", repo.KustomizeOverlays)
+	}
+}
+
 func TestRun_RendersKustomizationWithSingleBaseResource(t *testing.T) {
 	server := newKustomizeTestServer(t,
 		map[string]string{

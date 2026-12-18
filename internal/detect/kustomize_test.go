@@ -7,6 +7,59 @@ import (
 	"github.com/ketilaa/stack-atlas/internal/detect"
 )
 
+func TestIsUnsupportedReference_SCPStyleWithUser(t *testing.T) {
+	if !detect.IsUnsupportedReference("git@github.com:example/repo.git") {
+		t.Error("git@host:path (SCP-style, the form git's own docs recommend) must be rejected")
+	}
+}
+
+func TestIsUnsupportedReference_SCPStyleBareHostColon(t *testing.T) {
+	if !detect.IsUnsupportedReference("github.com:example/repo.git") {
+		t.Error("bare host:path (no user@, still a valid git remote spec) must be rejected")
+	}
+}
+
+func TestIsUnsupportedReference_SCPStyleNoSlash(t *testing.T) {
+	if !detect.IsUnsupportedReference("git.example.com:repo.git") {
+		t.Error("host:repo.git with no '/' anywhere must still be rejected")
+	}
+}
+
+func TestIsUnsupportedReference_GenericHostLikeFirstSegment(t *testing.T) {
+	// Not one of the specifically-named hosts - the guard must not be a
+	// fixed host allowlist, since kustomize's own remote-base detection
+	// isn't limited to github.com/gitlab.com/bitbucket.org either.
+	if !detect.IsUnsupportedReference("git.internal.example.org/team/base") {
+		t.Error("a first path segment that looks like a hostname must be rejected regardless of which host")
+	}
+}
+
+func TestIsUnsupportedReference_GitSuffix(t *testing.T) {
+	if !detect.IsUnsupportedReference("../charts/mychart.git") {
+		t.Error("a reference ending in .git must be rejected")
+	}
+}
+
+func TestIsUnsupportedReference_QueryString(t *testing.T) {
+	if !detect.IsUnsupportedReference("base?submodules=false") {
+		t.Error("a go-getter-style query string must be rejected, not just ?ref=")
+	}
+}
+
+func TestIsUnsupportedReference_PlainFilenameWithDotIsSafe(t *testing.T) {
+	if detect.IsUnsupportedReference("deployment.yaml") {
+		t.Error("a plain same-directory filename must never be rejected just because it has a dot in it")
+	}
+}
+
+func TestIsUnsupportedReference_RelativeParentPathIsSafe(t *testing.T) {
+	for _, ref := range []string{"../base", "../../base", "./base", "base", "base/deployment.yaml"} {
+		if detect.IsUnsupportedReference(ref) {
+			t.Errorf("IsUnsupportedReference(%q) = true, want false - an ordinary relative path within the repository", ref)
+		}
+	}
+}
+
 func TestKustomizationReferences_ResourcesOnly(t *testing.T) {
 	content := []byte(`
 resources:
@@ -123,6 +176,47 @@ spec:
 		t.Fatal("SourcePaths is empty - every rendered resource must carry provenance")
 	}
 	t.Logf("SourcePaths = %v", r.SourcePaths)
+}
+
+func TestRenderKustomization_GeneratedResourceWithoutFileSourceIsSkipped(t *testing.T) {
+	// configMapGenerator is explicitly out of scope for this slice
+	// (see RenderKustomization's doc comment), but a kustomization
+	// combining it with an in-scope patched resource is an extremely
+	// common real-world shape - the generator's output must be
+	// omitted, not take down the whole render.
+	files := map[string][]byte{
+		"kubernetes/kustomization.yaml": []byte(`
+resources:
+- deployment.yaml
+configMapGenerator:
+- name: app-config
+  literals:
+  - FOO=bar
+`),
+		"kubernetes/deployment.yaml": []byte(`
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+      - name: api
+        image: myapp:1.0.0
+`),
+	}
+
+	resources, err := detect.RenderKustomization("kubernetes/kustomization.yaml", files)
+	if err != nil {
+		t.Fatalf("err = %v, want nil - the generated ConfigMap should be silently omitted, not fail the render", err)
+	}
+	if len(resources) != 1 || resources[0].Kind != "Deployment" || resources[0].Name != "api" {
+		t.Fatalf("resources = %+v, want exactly the one Deployment (generated ConfigMap has no file source, so it's omitted)", resources)
+	}
+	if len(resources[0].SourcePaths) == 0 {
+		t.Error("the Deployment's own SourcePaths must still be populated normally")
+	}
 }
 
 func TestRenderKustomization_PatchesStrategicMergeOverridesImageTag(t *testing.T) {

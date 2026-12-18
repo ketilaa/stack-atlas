@@ -35,9 +35,7 @@ func IsKustomizationFileName(name string) bool {
 // IsUnsupportedReference reports whether ref - a resources/bases/
 // patches entry from a kustomization file, exactly as written - looks
 // like a remote (non-repository) reference rather than a path within
-// the same repository: a URL, an absolute path, or one of the
-// go-getter-style forms kustomize's own remote-base loader recognizes
-// (e.g. "git::https://...", "github.com/org/repo//path?ref=branch").
+// the same repository.
 //
 // This matters because kustomize's loader switches to actually
 // cloning a remote git repository to a real temp directory on disk the
@@ -48,24 +46,53 @@ func IsKustomizationFileName(name string) bool {
 // at all: internal/discovery calls this before fetching or including
 // any such reference, and RenderKustomization calls it again as
 // defense in depth (see withOriginAnnotationsRequested's caller).
+//
+// Deliberately an allowlist-shaped check (reject anything that could
+// plausibly be remote), not a blocklist of specific known forms or
+// hosts: an earlier version of this function enumerated
+// "git::"/"?ref="/github.com/gitlab.com/bitbucket.org by name, which
+// missed real forms kustomize's own loader treats as remote - in
+// particular git's SCP-style syntax ("git@host:path" or even bare
+// "host:path", with or without a "/" anywhere in it) and any other
+// host, not just the three named ones. Confirmed against the
+// vendored library's own internal/git/repospec.go, whose own doc
+// comment names the SCP form explicitly and whose host matching isn't
+// limited to a fixed list. A false positive here (rejecting a
+// legitimate local path - e.g. one whose first segment happens to
+// contain a dot, or that literally ends in ".git") only costs an
+// honest "unknown" outcome for that overlay; a false negative risks a
+// real outbound network call and disk write from inside this process,
+// so this errs toward rejecting anything ambiguous.
 func IsUnsupportedReference(ref string) bool {
 	if ref == "" {
 		return false
 	}
-	if strings.Contains(ref, "://") {
-		return true
-	}
 	if path.IsAbs(ref) {
 		return true
 	}
-	if strings.HasPrefix(ref, "git::") {
+	// A literal ":" is never needed in an ordinary same-repository
+	// relative path, but is exactly the delimiter every remote form
+	// uses: a URL scheme ("https://..."), go-getter's "git::" forcing
+	// prefix, and git's SCP-style "[user@]host:path". "@" and "?" are
+	// likewise never needed locally (an SCP-style user prefix, and a
+	// go-getter query string like "?ref=branch"/"?submodules=false"
+	// respectively).
+	if strings.ContainsAny(ref, ":@?") {
 		return true
 	}
-	if strings.Contains(ref, "?ref=") {
+	if strings.HasSuffix(ref, ".git") {
 		return true
 	}
-	if strings.Contains(ref, "github.com/") || strings.Contains(ref, "gitlab.com/") || strings.Contains(ref, "bitbucket.org/") {
-		return true
+	// A reference with more than one path segment whose first segment
+	// looks like a DNS hostname (contains a "." and isn't a relative-
+	// path sentinel) is treated as a potential go-getter-style
+	// "host.tld/path" remote reference, the same heuristic kustomize's
+	// own loader uses - not limited to specific named hosts.
+	if i := strings.IndexByte(ref, '/'); i >= 0 {
+		first := ref[:i]
+		if first != "." && first != ".." && strings.Contains(first, ".") {
+			return true
+		}
 	}
 	return false
 }
@@ -254,9 +281,20 @@ func RenderKustomization(kustomizationPath string, files map[string][]byte) ([]i
 
 	resources := make([]inventory.KustomizeResource, 0, resMap.Size())
 	for _, r := range resMap.Resources() {
-		sourcePaths, err := resourceSourcePaths(r, dir, files)
+		sourcePaths, skip, err := resourceSourcePaths(r, dir, files)
 		if err != nil {
 			return nil, fmt.Errorf("kustomize: could not determine provenance for %s/%s: %w", r.GetKind(), r.GetName(), err)
+		}
+		if skip {
+			// Not sourced from a resources:/patches: file at all - e.g.
+			// a configMapGenerator/secretGenerator's output, which this
+			// slice doesn't support (see this function's doc comment).
+			// Omitting it is the same "not evidence, not an error"
+			// treatment ParseKubernetesManifest gives a document with
+			// no apiVersion/kind: a generator existing elsewhere in the
+			// same kustomization must not take down every other,
+			// genuinely file-sourced resource it renders alongside.
+			continue
 		}
 		if len(sourcePaths) == 0 {
 			return nil, fmt.Errorf("kustomize: internal: rendered resource %s/%s has no source paths", r.GetKind(), r.GetName())
@@ -314,18 +352,29 @@ func RenderKustomization(kustomizationPath string, files map[string][]byte) ([]i
 //
 // Requires RenderKustomization to have requested origin/transformer
 // annotations via withOriginAnnotationsRequested - without that,
-// kustomize tracks neither, and this always returns empty, which
-// RenderKustomization then treats as a hard error rather than
-// evidence with no source.
+// kustomize tracks neither, and this always returns empty with
+// skip=false, which RenderKustomization then treats as a hard error
+// rather than evidence with no source.
+//
+// skip is true for a resource kustomize produced some way other than
+// reading it from a resources:/patches: file - most notably a
+// generator's output (configMapGenerator/secretGenerator), which
+// kustomize's own origin tracking represents as an Origin with no
+// Path at all (only ConfiguredIn, naming the kustomization file that
+// configured the generator, not a resources: entry). Generators are
+// explicitly out of scope for this slice (see RenderKustomization's
+// doc comment) and have no file-based source this function can
+// attribute - skip, don't error, so one generator elsewhere in the
+// same kustomization doesn't take down every other, genuinely
+// file-sourced resource.
 //
 // A remote origin or configuring kustomization (Repo set) is treated
 // as an error: internal/discovery is responsible for refusing to
 // resolve any remote reference before RenderKustomization is ever
 // called, so seeing one here means that guard was bypassed - fail
 // closed rather than silently accept it.
-func resourceSourcePaths(r *resource.Resource, dir string, files map[string][]byte) ([]string, error) {
+func resourceSourcePaths(r *resource.Resource, dir string, files map[string][]byte) (paths []string, skip bool, err error) {
 	seen := map[string]bool{}
-	var paths []string
 	add := func(p string) {
 		if !seen[p] {
 			seen[p] = true
@@ -335,36 +384,35 @@ func resourceSourcePaths(r *resource.Resource, dir string, files map[string][]by
 
 	origin, err := r.GetOrigin()
 	if err != nil {
-		return nil, fmt.Errorf("reading origin: %w", err)
+		return nil, false, fmt.Errorf("reading origin: %w", err)
 	}
-	if origin != nil {
-		if origin.Repo != "" {
-			return nil, fmt.Errorf("resource has a remote origin (repo %q) - this must have been rejected before rendering", origin.Repo)
-		}
-		if origin.Path != "" {
-			add(path.Clean(path.Join(dir, origin.Path)))
-		}
+	if origin == nil || origin.Path == "" {
+		return nil, true, nil
 	}
+	if origin.Repo != "" {
+		return nil, false, fmt.Errorf("resource has a remote origin (repo %q) - this must have been rejected before rendering", origin.Repo)
+	}
+	add(path.Clean(path.Join(dir, origin.Path)))
 
 	transformations, err := r.GetTransformations()
 	if err != nil {
-		return nil, fmt.Errorf("reading transformations: %w", err)
+		return nil, false, fmt.Errorf("reading transformations: %w", err)
 	}
 	for _, t := range transformations {
 		if t == nil || t.ConfiguredIn == "" {
 			continue
 		}
 		if t.Repo != "" {
-			return nil, fmt.Errorf("resource has a remote transformer origin (repo %q) - this must have been rejected before rendering", t.Repo)
+			return nil, false, fmt.Errorf("resource has a remote transformer origin (repo %q) - this must have been rejected before rendering", t.Repo)
 		}
 		configuringPath := path.Clean(path.Join(dir, t.ConfiguredIn))
 		configuringContent, ok := files[configuringPath]
 		if !ok {
-			return nil, fmt.Errorf("transformer config %s not present in files", configuringPath)
+			return nil, false, fmt.Errorf("transformer config %s not present in files", configuringPath)
 		}
 		_, patchFiles, err := KustomizationReferences(configuringContent)
 		if err != nil {
-			return nil, fmt.Errorf("parsing transformer config %s: %w", configuringPath, err)
+			return nil, false, fmt.Errorf("parsing transformer config %s: %w", configuringPath, err)
 		}
 		configuringDir := path.Dir(configuringPath)
 		for _, pf := range patchFiles {
@@ -373,5 +421,5 @@ func resourceSourcePaths(r *resource.Resource, dir string, files map[string][]by
 	}
 
 	sort.Strings(paths)
-	return paths, nil
+	return paths, false, nil
 }

@@ -653,11 +653,16 @@ func yamlFiles(entries []inventory.Entry) []inventory.Entry {
 // calls.
 const maxKustomizeFiles = 200
 
-// kustomizationFiles returns the kustomization-named file entries in
-// entries (not recursive - entries from one directory level), in
-// detect.KustomizationFileNames' priority order when more than one
-// coexists (matching kustomize's own lookup order, same reasoning as
-// looksLikeDockerfile's single-name convention).
+// kustomizationFiles returns, for one directory level's entries (not
+// recursive), at most one kustomization-named file entry: whichever
+// recognized name (detect.KustomizationFileNames) is present with the
+// highest priority. A directory with more than one recognized name
+// present (e.g. both kustomization.yaml and kustomization.yml, likely
+// left over from a migration) is exactly as ambiguous to Stack Atlas
+// as it would be to `kustomize build` itself, which also only ever
+// uses one - returning every match as independent candidates would
+// produce duplicate, inconsistent kustomize_overlays entries for what
+// is really one configuration.
 func kustomizationFiles(entries []inventory.Entry) []inventory.Entry {
 	byName := map[string]inventory.Entry{}
 	for _, e := range entries {
@@ -665,13 +670,12 @@ func kustomizationFiles(entries []inventory.Entry) []inventory.Entry {
 			byName[e.Name] = e
 		}
 	}
-	var files []inventory.Entry
 	for _, name := range detect.KustomizationFileNames {
 		if e, ok := byName[name]; ok {
-			files = append(files, e)
+			return []inventory.Entry{e}
 		}
 	}
-	return files
+	return nil
 }
 
 // kustomizationCandidates finds every kustomization-named file
@@ -755,7 +759,7 @@ func resolveKustomizationFiles(ctx context.Context, client *gitlab.Client, p git
 				if err := resolveFile(resolved); err != nil {
 					return err
 				}
-			case strings.HasSuffix(resolved, ".yaml") || strings.HasSuffix(resolved, ".yml"):
+			case strings.HasSuffix(resolved, ".yaml") || strings.HasSuffix(resolved, ".yml") || strings.HasSuffix(resolved, ".json"):
 				if _, err := fetchInto(resolved); err != nil {
 					return err
 				}
