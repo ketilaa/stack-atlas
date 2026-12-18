@@ -1330,6 +1330,56 @@ func TestRun_KubernetesManifestDescendsMultipleLevelsIntoSubdirectories(t *testi
 	}
 }
 
+func TestRun_KubernetesManifestsFoundButIncompleteWalkStillReportsError(t *testing.T) {
+	// kubernetes/ has its own service.yaml (found immediately) and a
+	// sibling subdirectory "flaky" that fails to list. Unlike a known
+	// candidate's content fetch failing (where partial success elsewhere
+	// is reported without an error, since the missing evidence is a
+	// single known file), an incomplete subdirectory walk means there
+	// may be manifests this search never even discovered candidates for
+	// - that uncertainty must survive even though service.yaml was
+	// found, not get silently dropped just because *something* was
+	// found.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/repository/files/"):
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("apiVersion: v1\nkind: Service\nmetadata:\n  name: svc\n"))
+		case strings.Contains(r.URL.Path, "/repository/tree"):
+			switch r.URL.Query().Get("path") {
+			case "":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"a","name":"kubernetes","type":"tree","path":"kubernetes"}]`))
+			case "kubernetes":
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`[{"id":"b","name":"service.yaml","type":"blob","path":"kubernetes/service.yaml"},{"id":"c","name":"flaky","type":"tree","path":"kubernetes/flaky"}]`))
+			case "kubernetes/flaky":
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				t.Errorf("unexpected tree request for path %q", r.URL.Query().Get("path"))
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(buildProjectsJSON([]gitlabProjectJSON{
+				{ID: 1, Name: "alpha", PathWithNamespace: "team/alpha", DefaultBranch: "main"},
+			})))
+		}
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, testToken, false)
+	doc := discovery.Run(context.Background(), client, server.URL, fixedTime)
+
+	repo := doc.Repositories[0]
+	if len(repo.KubernetesManifests) != 1 || repo.KubernetesManifests[0].Path != "kubernetes/service.yaml" {
+		t.Fatalf("KubernetesManifests = %+v, want the one manifest that was actually found", repo.KubernetesManifests)
+	}
+	if repo.KubernetesAnalysisError == "" {
+		t.Error("KubernetesAnalysisError is empty, want it set - the flaky/ subdirectory was never fully explored, so there may be more manifests this search never discovered")
+	}
+}
+
 func TestRun_NonManifestYAMLFileSilentlySkipped(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

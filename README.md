@@ -267,12 +267,18 @@ statically import, which Go's result cache can get wrong otherwise (see
   real repositories keep manifests at more than one level at once (a
   Kustomize-style `base/`/`overrides/` layout) rather than evidence
   anywhere being sufficient on its own.
-- Ecosystem detection's and Dockerfile discovery's fallback searches
-  are independent of each other — for a repository with no evidence at
-  the root for either, both end up walking the same subdirectories
-  separately rather than sharing one combined walk. Accepted for now
-  as the cost of keeping the two decoupled; worth revisiting if a third
-  detector needing the same pattern shows up.
+- Ecosystem detection's, Dockerfile discovery's, and Kubernetes
+  manifest discovery's fallback searches are all independent of each
+  other — for a repository with no evidence at the root for any of
+  them, each one ends up walking the same subdirectories separately
+  rather than sharing one combined walk. A third detector needing the
+  same pattern (the condition previously named as the trigger to
+  revisit this) has now shown up; still accepted for now, since a
+  combined walk would need to reconcile two different stopping rules
+  (stop at first match vs. collect everything) into one pass, and that
+  redesign hasn't been shown to be worth its own risk yet — revisit if
+  it's ever shown to matter in practice (e.g. API rate limiting on a
+  real instance).
 - Structure, ecosystem-detection, Dockerfile, and Kubernetes-manifest
   fetches all run one repository at a time, sequentially — on an
   instance with hundreds of repositories, total run time scales with
@@ -299,6 +305,15 @@ statically import, which Go's result cache can get wrong otherwise (see
   not unwrapped into their own entries. Not yet implemented because no
   real-world evidence has shown this convention in use; revisit once it
   does.
+- Kubernetes manifest discovery's subdirectory descent skips `vendor/`
+  and `node_modules/` directories, the same exclusion ecosystem/
+  Dockerfile detection use to avoid false-positive ecosystem evidence
+  from a vendored dependency's own manifest. That original reasoning
+  doesn't obviously apply to Kubernetes manifests (a vendored Helm
+  chart's rendered output under `vendor/` could be real evidence), but
+  it's reused as-is rather than special-cased, since no real-world
+  evidence has shown manifests actually living under a `vendor/`-named
+  directory; revisit if that changes.
 - No CI/CD parsing, dependency extraction, or security indicators yet.
 - Only one Git provider's worth of behavior exists today, so the
   provider/inventory separation is informed by a single example and may

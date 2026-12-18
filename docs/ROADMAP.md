@@ -75,6 +75,15 @@ change as earlier increments reveal better next steps.
    decoupled; worth merging into one combined walk only if a third
    detector needing the same pattern shows up and makes the redundancy
    actually expensive.
+
+   **Update:** a third detector needing the same pattern (Kubernetes
+   manifest discovery, increment 5) has since shown up. Still not
+   merged - the two search styles (stop at first match vs. collect
+   everything, added for increment 5's own reasons) would need
+   reconciling into one combined walk, and the redundancy hasn't been
+   shown to be expensive enough in practice (e.g. via API rate
+   limiting) to justify that redesign's own risk yet. See README's
+   "Current limitations".
 5. **Kubernetes manifest analysis.** Discovers and parses plain
    Kubernetes YAML manifests, plus OpenShift-specific resources (e.g.
    Routes), found under a top-level `kubernetes/`, `k8s/`, or

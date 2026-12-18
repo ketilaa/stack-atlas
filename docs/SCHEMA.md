@@ -288,7 +288,16 @@ directory's own manifest (e.g. `kubernetes/service.yaml`) alongside
 Kustomize-style layout - so finding evidence at one level must not stop
 the search from also finding evidence at another. Every subdirectory
 within the bound is visited and contributes its own `.yaml`/`.yml`
-candidates, however many levels deep that takes.
+candidates, however many levels deep that takes - the walk also stops
+once it has accumulated too many total candidates across every
+directory it has visited, the same "unknown, not confirmed absent"
+outcome as hitting the directory-visit bound. Like every other
+fallback search, this descent skips `vendor`/`node_modules`
+directories too; that exclusion's original purpose (avoiding a
+false-positive ecosystem from a vendored dependency's own manifest)
+doesn't obviously apply to Kubernetes manifests, but it's reused as-is
+since no real-world evidence has shown manifests living under a
+`vendor/`-named directory - revisit if that changes.
 
 Every `.yaml`/`.yml` file found this way is a candidate. Each candidate
 is parsed as a (possibly multi-document) YAML

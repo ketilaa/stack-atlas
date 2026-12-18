@@ -30,16 +30,29 @@ var skippedDirectoryNames = map[string]bool{
 }
 
 // maxSearchDirs bounds every fallback subdirectory walk (see
-// walkSubdirectories) so a pathologically wide/deep repository can't
-// turn detection into the unbounded "generic deep structure discovery"
-// increment that was deliberately not built. It's generous relative to
-// any real repository observed so far (which had at most dozens of
-// top-level entries) - this is an internal safety valve, not a tunable
-// knob, since the right amount of searching depends on finding
-// evidence, not on a fixed number chosen in advance. Each detector
-// (ecosystems, Dockerfiles) gets its own independent budget rather than
-// sharing one, so one detector's search can't starve another's.
+// walkSubdirectories and walkAllSubdirectories) so a pathologically
+// wide/deep repository can't turn detection into the unbounded
+// "generic deep structure discovery" increment that was deliberately
+// not built. It's generous relative to any real repository observed so
+// far (which had at most dozens of top-level entries) - this is an
+// internal safety valve, not a tunable knob, since the right amount of
+// searching depends on finding evidence, not on a fixed number chosen
+// in advance. Each detector (ecosystems, Dockerfiles, Kubernetes
+// manifests) gets its own independent budget rather than sharing one,
+// so one detector's search can't starve another's.
 const maxSearchDirs = 200
+
+// maxWalkResults bounds the total number of items walkAllSubdirectories
+// will accumulate across every directory it visits. Unlike
+// walkSubdirectories (which stops at the first match, so its result is
+// inherently bounded to one directory's worth of evidence),
+// walkAllSubdirectories never stops early on its own - without this,
+// a repository with many manifest files spread across many
+// subdirectories could turn a bounded directory-visit budget
+// (maxSearchDirs) into an unbounded number of candidates, and
+// therefore an unbounded number of individual file fetches in the
+// caller's later fetch phase.
+const maxWalkResults = 500
 
 // Run discovers repositories from the given GitLab client and assembles a
 // versioned inventory Document. It never returns an error itself: any
@@ -172,6 +185,22 @@ func detectRepositoryEcosystems(
 	return []inventory.Ecosystem{}, "", false
 }
 
+// wrapSearchError turns a walkSubdirectories/walkAllSubdirectories
+// error into one safe to surface as a detector's own *_error field: an
+// authentication failure passes through unwrapped (callers check it
+// with errors.Is), and anything else (today, only errIncompleteSearch)
+// becomes a fixed, detector-specific message, since the underlying
+// walk error carries no further detail worth preserving.
+func wrapSearchError(err error, label string) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, gitlab.ErrAuthentication) {
+		return err
+	}
+	return errors.New("gitlab: " + label + " search could not be completed for one or more subdirectories")
+}
+
 // detectEcosystemsDeeper walks p's subdirectories (see walkSubdirectories)
 // looking for ecosystem evidence, stopping as soon as any directory's
 // entries yield one.
@@ -181,12 +210,25 @@ func detectEcosystemsDeeper(ctx context.Context, client *gitlab.Client, p gitlab
 		return eco, len(eco) > 0
 	})
 	if err != nil {
-		if errors.Is(err, gitlab.ErrAuthentication) {
-			return nil, err
-		}
-		return nil, errors.New("gitlab: ecosystem evidence search could not be completed for one or more subdirectories")
+		return nil, wrapSearchError(err, "ecosystem evidence")
 	}
 	return result, nil
+}
+
+// visitNextDirectory dequeues and lists the next directory in queue -
+// the single per-directory GitLab call shared by walkSubdirectories and
+// walkAllSubdirectories, which differ only in what they do with each
+// directory's entries and when they stop. rest is the queue with that
+// directory already removed, returned regardless of whether the fetch
+// succeeded.
+func visitNextDirectory(ctx context.Context, client *gitlab.Client, p gitlab.Project, queue []string) (entries []inventory.Entry, rest []string, err error) {
+	dir := queue[0]
+	rest = queue[1:]
+	tree, err := client.ListTree(ctx, p.ID, p.DefaultBranch, dir)
+	if err != nil {
+		return nil, rest, err
+	}
+	return mapEntries(tree), rest, nil
 }
 
 // walkSubdirectories performs an adaptive, breadth-first walk of p's
@@ -218,11 +260,10 @@ func walkSubdirectories[T any](
 	incomplete := false
 
 	for len(queue) > 0 && visited < maxSearchDirs {
-		dir := queue[0]
-		queue = queue[1:]
+		var entries []inventory.Entry
+		var err error
+		entries, queue, err = visitNextDirectory(ctx, client, p, queue)
 		visited++
-
-		tree, err := client.ListTree(ctx, p.ID, p.DefaultBranch, dir)
 		if err != nil {
 			if errors.Is(err, gitlab.ErrAuthentication) {
 				return zero, err
@@ -231,7 +272,6 @@ func walkSubdirectories[T any](
 			continue
 		}
 
-		entries := mapEntries(tree)
 		if result, matched := check(entries); matched {
 			return result, nil
 		}
@@ -248,22 +288,26 @@ func walkSubdirectories[T any](
 	return zero, nil
 }
 
-// errIncompleteSearch indicates a walkSubdirectories search ended
-// without finding evidence but also without confirming there's none -
-// a fetch failed, or the search bound was hit first. Callers wrap it
-// with detector-specific context before surfacing it.
+// errIncompleteSearch indicates a walkSubdirectories or
+// walkAllSubdirectories search ended without finding (or fully
+// collecting) evidence but also without confirming there's none - a
+// fetch failed, the search bound was hit, or (for
+// walkAllSubdirectories only) the result cap was hit, all while
+// directories were still left unexplored. Callers wrap it with
+// detector-specific context before surfacing it.
 var errIncompleteSearch = errors.New("search could not be completed for one or more subdirectories")
 
 // walkAllSubdirectories performs the same adaptive, breadth-first,
 // bounded (maxSearchDirs), deterministically-ordered walk as
 // walkSubdirectories, but never stops at the first directory where
 // collect finds something: it visits every reachable directory within
-// the budget and accumulates collect's result from each one. Use this
-// instead of walkSubdirectories when evidence can legitimately live in
-// more than one place at once - e.g. a kubernetes/ directory's own
-// service.yaml alongside base/ and overrides/ children that each hold
-// more manifests, a real Kustomize-style layout - rather than any one
-// piece of evidence being sufficient on its own.
+// the budget and accumulates collect's result from each one, up to
+// maxWalkResults total. Use this instead of walkSubdirectories when
+// evidence can legitimately live in more than one place at once - e.g.
+// a kubernetes/ directory's own service.yaml alongside base/ and
+// overrides/ children that each hold more manifests, a real
+// Kustomize-style layout - rather than any one piece of evidence being
+// sufficient on its own.
 //
 // Like walkSubdirectories, a single subdirectory's fetch failure
 // (other than authentication) is skipped rather than aborting the
@@ -286,11 +330,10 @@ func walkAllSubdirectories[T any](
 	incomplete := false
 
 	for len(queue) > 0 && visited < maxSearchDirs {
-		dir := queue[0]
-		queue = queue[1:]
+		var entries []inventory.Entry
+		var err error
+		entries, queue, err = visitNextDirectory(ctx, client, p, queue)
 		visited++
-
-		tree, err := client.ListTree(ctx, p.ID, p.DefaultBranch, dir)
 		if err != nil {
 			if errors.Is(err, gitlab.ErrAuthentication) {
 				return results, err
@@ -299,8 +342,11 @@ func walkAllSubdirectories[T any](
 			continue
 		}
 
-		entries := mapEntries(tree)
 		results = append(results, collect(entries)...)
+		if len(results) >= maxWalkResults {
+			incomplete = true
+			break
+		}
 		queue = append(queue, directoryPaths(entries)...)
 	}
 
@@ -434,10 +480,7 @@ func dockerfileCandidatesDeeper(ctx context.Context, client *gitlab.Client, p gi
 		return candidates, len(candidates) > 0
 	})
 	if err != nil {
-		if errors.Is(err, gitlab.ErrAuthentication) {
-			return nil, err
-		}
-		return nil, errors.New("gitlab: Dockerfile search could not be completed for one or more subdirectories")
+		return nil, wrapSearchError(err, "Dockerfile")
 	}
 	return result, nil
 }
@@ -473,13 +516,20 @@ var kubernetesDirectoryNames = map[string]bool{
 // (e.g. kubernetes/service.yaml) alongside base/ and overrides/
 // children that each hold more, so finding evidence at one level must
 // not stop the search from also finding evidence at another.
+//
+// Like every other fallback search, this reuses directoryPaths, which
+// excludes vendor/ and node_modules/ - a filter whose original
+// rationale (a vendored dependency's own manifest shouldn't produce a
+// false-positive ecosystem) doesn't obviously carry over to Kubernetes
+// manifests, where a vendored Helm chart's rendered output could be
+// real, intended evidence. Reused as-is rather than special-cased,
+// since there's no real-world evidence yet of manifests actually
+// living under a vendor/-named directory to justify diverging - revisit
+// if that changes.
 func kubernetesManifestCandidates(ctx context.Context, client *gitlab.Client, p gitlab.Project, dirs []inventory.Entry) ([]inventory.Entry, error) {
 	candidates, err := walkAllSubdirectories(ctx, client, p, dirs, yamlFiles)
 	if err != nil {
-		if errors.Is(err, gitlab.ErrAuthentication) {
-			return candidates, err
-		}
-		return candidates, errors.New("gitlab: Kubernetes manifest search could not be completed for one or more subdirectories")
+		return candidates, wrapSearchError(err, "Kubernetes manifest")
 	}
 	return candidates, nil
 }
@@ -546,7 +596,8 @@ func analyzeKubernetesManifests(
 	// A fetch failure is more specific/relevant than an earlier,
 	// unrelated directory-listing failure - it's the one actually
 	// blocking "no manifests found" from being a confirmed fact here,
-	// so it takes priority when both kinds of error occurred.
+	// so it takes priority when both kinds of error occurred and
+	// nothing was found at all.
 	if len(found) == 0 {
 		if fetchErr != nil {
 			return []inventory.KubernetesManifest{}, describeError(fetchErr), false
@@ -557,6 +608,17 @@ func analyzeKubernetesManifests(
 	}
 	if found == nil {
 		found = []inventory.KubernetesManifest{}
+	}
+	// An incomplete subdirectory walk (walkErr) means there may be
+	// manifests this search never even discovered candidates for -
+	// that's a different, broader kind of uncertainty than a specific
+	// known candidate's content failing to fetch (handled above, and
+	// deliberately not reported once anything else succeeds), and it
+	// doesn't go away just because something was found elsewhere.
+	// Reported alongside found rather than instead of it: the manifests
+	// that were found are still real, confirmed evidence.
+	if walkErr != nil {
+		return found, describeError(walkErr), false
 	}
 	return found, "", false
 }

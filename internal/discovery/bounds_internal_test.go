@@ -50,3 +50,47 @@ func TestWalkSubdirectories_BoundExhaustedReportsIncomplete(t *testing.T) {
 		t.Errorf("entries = %+v, want nil (the zero value) alongside the error", entries)
 	}
 }
+
+// Targets walkAllSubdirectories itself - the shared primitive
+// kubernetesManifestCandidates is built on. Unlike walkSubdirectories
+// (bounded only by the number of directories visited, since it stops
+// at the first match), walkAllSubdirectories never stops early on its
+// own, so without an independent cap on the total accumulated results,
+// a repository with many manifest files spread across many
+// subdirectories could turn into an unbounded number of GitLab API
+// calls in the caller's later fetch phase.
+func TestWalkAllSubdirectories_ResultCapReportsIncompleteAlongsidePartialResults(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		dir := r.URL.Query().Get("path")
+		// Every directory has exactly one subdirectory of its own, so
+		// the walk never runs out of its own queue - it must be the
+		// result cap, not queue exhaustion, that stops it.
+		fmt.Fprintf(w, `[{"id":"a","name":"next","type":"tree","path":"%s/next"}]`, dir)
+	}))
+	defer server.Close()
+
+	client := gitlab.NewClient(server.URL, "test-token", false)
+	p := gitlab.Project{ID: 1, DefaultBranch: "main"}
+	rootEntries := []inventory.Entry{{Name: "root", Path: "root", Type: "directory"}}
+
+	results, err := walkAllSubdirectories(context.Background(), client, p, rootEntries, func(entries []inventory.Entry) []string {
+		// A large batch per directory so the cap is reached after a
+		// handful of visits, well under maxSearchDirs.
+		batch := make([]string, 100)
+		for i := range batch {
+			batch[i] = "x"
+		}
+		return batch
+	})
+	if err == nil {
+		t.Fatal("walkAllSubdirectories() expected an error once the result cap is exceeded with the walk still incomplete, got nil")
+	}
+	if len(results) == 0 {
+		t.Error("results is empty, want the partial results collected before the cap was hit")
+	}
+	if len(results) > maxWalkResults {
+		t.Errorf("got %d results, want at most maxWalkResults (%d)", len(results), maxWalkResults)
+	}
+}
