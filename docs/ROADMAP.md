@@ -88,14 +88,25 @@ change as earlier increments reveal better next steps.
    without a special case for either. See `docs/SCHEMA.md`'s
    "Kubernetes manifest analysis" section.
 
-   Known, deliberately deferred: unlike (3) and (4), there is no
-   bounded-fallback descent into nested subdirectories yet — only a
-   top-level `kubernetes/`/`k8s/`/`openshift/` directory is searched,
-   since no real-world evidence has yet shown manifests living deeper
-   than that (if it does, add the same fallback the other two
-   detectors use). Helm charts and Kustomize overlays are not rendered
-   or resolved — a template file that isn't valid standalone YAML is
-   silently skipped, not reported as an error; that's (6)'s concern.
+   **Update:** a real-world inventory run confirmed manifests do nest
+   below a `kubernetes/`/`k8s/`/`openshift/` directory in practice (a
+   Kustomize-style layout: a directory's own `service.yaml` alongside
+   `base/`/`overrides/` children each holding more manifests), the
+   same kind of evidence that justified (3)/(4)'s own bounded fallback
+   search. Extended discovery to descend into those directories'
+   subdirectories via the same bounded walk - but, unlike (3)/(4),
+   never stopping at the first subdirectory with evidence, since here
+   evidence legitimately exists at more than one level at once rather
+   than any one piece being sufficient on its own.
+
+   Known, deliberately deferred: Helm charts and Kustomize overlays are
+   not rendered or resolved — a template file that isn't valid
+   standalone YAML is silently skipped, not reported as an error;
+   that's (6)'s concern. A `kind: List` document (the `kubectl get -o
+   yaml` bulk-export convention) is recorded as one resource named
+   `"List"` with no images rather than its embedded `items` being
+   unwrapped — no real-world evidence of that convention has been seen
+   yet.
 
 ## Hypothesized next increments
 

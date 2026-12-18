@@ -254,6 +254,66 @@ func walkSubdirectories[T any](
 // with detector-specific context before surfacing it.
 var errIncompleteSearch = errors.New("search could not be completed for one or more subdirectories")
 
+// walkAllSubdirectories performs the same adaptive, breadth-first,
+// bounded (maxSearchDirs), deterministically-ordered walk as
+// walkSubdirectories, but never stops at the first directory where
+// collect finds something: it visits every reachable directory within
+// the budget and accumulates collect's result from each one. Use this
+// instead of walkSubdirectories when evidence can legitimately live in
+// more than one place at once - e.g. a kubernetes/ directory's own
+// service.yaml alongside base/ and overrides/ children that each hold
+// more manifests, a real Kustomize-style layout - rather than any one
+// piece of evidence being sufficient on its own.
+//
+// Like walkSubdirectories, a single subdirectory's fetch failure
+// (other than authentication) is skipped rather than aborting the
+// whole walk - whatever was already collected elsewhere is still kept,
+// and the walk reports errIncompleteSearch alongside it so the caller
+// can still treat that partial result as real evidence while knowing
+// the walk didn't fully complete. An authentication failure stops
+// immediately (systemic - same token, every remaining call), returning
+// whatever was collected before it was hit.
+func walkAllSubdirectories[T any](
+	ctx context.Context,
+	client *gitlab.Client,
+	p gitlab.Project,
+	rootEntries []inventory.Entry,
+	collect func(entries []inventory.Entry) []T,
+) ([]T, error) {
+	var results []T
+	queue := directoryPaths(rootEntries)
+	visited := 0
+	incomplete := false
+
+	for len(queue) > 0 && visited < maxSearchDirs {
+		dir := queue[0]
+		queue = queue[1:]
+		visited++
+
+		tree, err := client.ListTree(ctx, p.ID, p.DefaultBranch, dir)
+		if err != nil {
+			if errors.Is(err, gitlab.ErrAuthentication) {
+				return results, err
+			}
+			incomplete = true
+			continue
+		}
+
+		entries := mapEntries(tree)
+		results = append(results, collect(entries)...)
+		queue = append(queue, directoryPaths(entries)...)
+	}
+
+	if len(queue) > 0 {
+		incomplete = true
+	}
+
+	if incomplete {
+		return results, errIncompleteSearch
+	}
+	return results, nil
+}
+
 // analyzeDockerfiles finds and parses any Dockerfiles in the repository.
 // It looks at the root first (free - rootEntries is already fetched);
 // if that finds no Dockerfile-named file and the repository has
@@ -393,25 +453,44 @@ func looksLikeDockerfile(name string) bool {
 }
 
 // kubernetesDirectoryNames are the confirmed real-world conventions for
-// where Kubernetes/OpenShift manifests live. Unlike Dockerfiles, there
-// is no confirmed evidence yet that these are ever nested below the
-// repository root, so discovery is deliberately root-level only for
-// now - no bounded fallback search, mirroring how every other detector
-// in this project started conservatively before evidence justified
-// going deeper.
+// where Kubernetes/OpenShift manifests live. Unlike a bare root-level
+// check, manifests are confirmed to also live in these directories'
+// own subdirectories (a real Kustomize-style layout: a kubernetes/
+// directory's own service.yaml alongside base/ and overrides/ children
+// that each hold more manifests) - see
+// kubernetesManifestCandidates.
 var kubernetesDirectoryNames = map[string]bool{
 	"kubernetes": true,
 	"k8s":        true,
 	"openshift":  true,
 }
 
+// kubernetesManifestCandidates finds every .yaml/.yml file reachable
+// from dirs (the repository's confirmed Kubernetes/OpenShift
+// directories), descending into their subdirectories via
+// walkAllSubdirectories rather than stopping at the first one that has
+// any - confirmed real repositories keep a directory's own manifest
+// (e.g. kubernetes/service.yaml) alongside base/ and overrides/
+// children that each hold more, so finding evidence at one level must
+// not stop the search from also finding evidence at another.
+func kubernetesManifestCandidates(ctx context.Context, client *gitlab.Client, p gitlab.Project, dirs []inventory.Entry) ([]inventory.Entry, error) {
+	candidates, err := walkAllSubdirectories(ctx, client, p, dirs, yamlFiles)
+	if err != nil {
+		if errors.Is(err, gitlab.ErrAuthentication) {
+			return candidates, err
+		}
+		return candidates, errors.New("gitlab: Kubernetes manifest search could not be completed for one or more subdirectories")
+	}
+	return candidates, nil
+}
+
 // analyzeKubernetesManifests finds root-level directories named
-// "kubernetes", "k8s", or "openshift", lists each one's immediate
-// contents, and parses any .yaml/.yml files found there. A file that
-// fetches successfully but doesn't parse as a Kubernetes-shaped
+// "kubernetes", "k8s", or "openshift" and parses any .yaml/.yml files
+// found anywhere within them (see kubernetesManifestCandidates). A file
+// that fetches successfully but doesn't parse as a Kubernetes-shaped
 // document (missing apiVersion/kind, or a Helm template) contributes
 // nothing - that's not evidence, not a failure, and Helm/Kustomize
-// awareness is a separate, later roadmap item.
+// template rendering itself is a separate, later roadmap item.
 //
 // A directory-listing or file-fetch failure is skipped rather than
 // fatal, so other candidates/directories still get a chance; it's only
@@ -442,25 +521,14 @@ func analyzeKubernetesManifests(
 			dirs = append(dirs, e)
 		}
 	}
-	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Path < dirs[j].Path })
 	if len(dirs) == 0 {
 		return []inventory.KubernetesManifest{}, "", false
 	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Path < dirs[j].Path })
 
-	var candidates []inventory.Entry
-	var listErr error
-	for _, dir := range dirs {
-		tree, err := client.ListTree(ctx, p.ID, p.DefaultBranch, dir.Path)
-		if err != nil {
-			if errors.Is(err, gitlab.ErrAuthentication) {
-				return []inventory.KubernetesManifest{}, describeError(err), true
-			}
-			if listErr == nil {
-				listErr = err
-			}
-			continue
-		}
-		candidates = append(candidates, yamlFiles(mapEntries(tree))...)
+	candidates, walkErr := kubernetesManifestCandidates(ctx, client, p, dirs)
+	if walkErr != nil && errors.Is(walkErr, gitlab.ErrAuthentication) {
+		return []inventory.KubernetesManifest{}, describeError(walkErr), true
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Path < candidates[j].Path })
 
@@ -483,8 +551,8 @@ func analyzeKubernetesManifests(
 		if fetchErr != nil {
 			return []inventory.KubernetesManifest{}, describeError(fetchErr), false
 		}
-		if listErr != nil {
-			return []inventory.KubernetesManifest{}, describeError(listErr), false
+		if walkErr != nil {
+			return []inventory.KubernetesManifest{}, describeError(walkErr), false
 		}
 	}
 	if found == nil {
