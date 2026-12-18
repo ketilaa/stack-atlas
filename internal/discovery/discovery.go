@@ -7,6 +7,8 @@ package discovery
 import (
 	"context"
 	"errors"
+	"fmt"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -138,6 +140,14 @@ func processRepository(ctx context.Context, client *gitlab.Client, p gitlab.Proj
 		ctx, client, p, repo.TopLevelEntries, repo.StructureError, structureOK, authFailed,
 	)
 	if k8sAuthFailed {
+		authFailed = true
+	}
+
+	var kustomizeAuthFailed bool
+	repo.KustomizeOverlays, repo.KustomizeAnalysisError, kustomizeAuthFailed = analyzeKustomizeOverlays(
+		ctx, client, p, repo.TopLevelEntries, repo.StructureError, structureOK, authFailed,
+	)
+	if kustomizeAuthFailed {
 		authFailed = true
 	}
 
@@ -633,6 +643,263 @@ func yamlFiles(entries []inventory.Entry) []inventory.Entry {
 		}
 	}
 	return files
+}
+
+// maxKustomizeFiles bounds the total number of files
+// resolveKustomizationFiles will fetch while resolving one
+// kustomization's graph (transitively) - a safety valve, same style as
+// maxSearchDirs/maxWalkResults, against a pathological chain of nested
+// bases/patches turning one overlay's resolution into unbounded API
+// calls.
+const maxKustomizeFiles = 200
+
+// kustomizationFiles returns the kustomization-named file entries in
+// entries (not recursive - entries from one directory level), in
+// detect.KustomizationFileNames' priority order when more than one
+// coexists (matching kustomize's own lookup order, same reasoning as
+// looksLikeDockerfile's single-name convention).
+func kustomizationFiles(entries []inventory.Entry) []inventory.Entry {
+	byName := map[string]inventory.Entry{}
+	for _, e := range entries {
+		if e.Type == "file" && detect.IsKustomizationFileName(e.Name) {
+			byName[e.Name] = e
+		}
+	}
+	var files []inventory.Entry
+	for _, name := range detect.KustomizationFileNames {
+		if e, ok := byName[name]; ok {
+			files = append(files, e)
+		}
+	}
+	return files
+}
+
+// kustomizationCandidates finds every kustomization-named file
+// reachable from dirs (the repository's confirmed Kubernetes/
+// OpenShift directories), descending into their subdirectories via
+// walkAllSubdirectories - the same convention and walk
+// kubernetesManifestCandidates uses, since a kustomization.yaml
+// legitimately exists at more than one level of the same directory
+// tree (a base alongside overlay children).
+func kustomizationCandidates(ctx context.Context, client *gitlab.Client, p gitlab.Project, dirs []inventory.Entry) ([]inventory.Entry, error) {
+	candidates, err := walkAllSubdirectories(ctx, client, p, dirs, kustomizationFiles)
+	if err != nil {
+		return candidates, wrapSearchError(err, "kustomization file")
+	}
+	return candidates, nil
+}
+
+// resolveKustomizationFiles recursively fetches rootPath's content
+// plus every resource/base/patch file its kustomization graph
+// (transitively) references, using detect.KustomizationReferences at
+// each step to learn what to fetch next. The result is keyed by
+// repository-root-relative path, exactly the form
+// detect.RenderKustomization's files parameter expects.
+//
+// Returns a non-nil error - and the graph is never partially returned,
+// since a partially-resolved graph must never be handed to
+// RenderKustomization as if it were complete - if any reference looks
+// remote (detect.IsUnsupportedReference; this is the authoritative
+// guard against kustomize's own remote-base loader shelling out to a
+// real `git clone`, see detect.IsUnsupportedReference's doc comment),
+// if a path resolves above the repository root, if any fetch fails, or
+// if the maxKustomizeFiles bound is hit. gitlab.ErrAuthentication
+// propagates unwrapped, matching every other I/O helper in this file.
+//
+// A reference is treated as a nested kustomization (recursed into, not
+// fetched as a terminal file) if it names a kustomization file
+// directly or resolves to a directory - matching kustomize's own
+// resources: semantics, where an entry can be a plain manifest file, a
+// base directory, or a direct path to another kustomization file.
+func resolveKustomizationFiles(ctx context.Context, client *gitlab.Client, p gitlab.Project, rootPath string) (map[string][]byte, error) {
+	files := map[string][]byte{}
+	visited := map[string]bool{}
+
+	var resolveFile func(filePath string) error
+	fetchInto := func(filePath string) ([]byte, error) {
+		if len(files) >= maxKustomizeFiles {
+			return nil, fmt.Errorf("kustomize: more than %d files referenced, stopping", maxKustomizeFiles)
+		}
+		content, err := client.GetRawFile(ctx, p.ID, p.DefaultBranch, filePath)
+		if err != nil {
+			return nil, err
+		}
+		files[filePath] = content
+		return content, nil
+	}
+
+	resolveFile = func(kustomizationPath string) error {
+		if visited[kustomizationPath] {
+			return nil
+		}
+		visited[kustomizationPath] = true
+
+		content, err := fetchInto(kustomizationPath)
+		if err != nil {
+			return err
+		}
+
+		resources, patchFiles, err := detect.KustomizationReferences(content)
+		if err != nil {
+			return err
+		}
+		dir := path.Dir(kustomizationPath)
+
+		for _, ref := range resources {
+			resolved, err := resolveRepoRelativePath(dir, ref)
+			if err != nil {
+				return err
+			}
+			switch {
+			case detect.IsKustomizationFileName(path.Base(resolved)):
+				if err := resolveFile(resolved); err != nil {
+					return err
+				}
+			case strings.HasSuffix(resolved, ".yaml") || strings.HasSuffix(resolved, ".yml"):
+				if _, err := fetchInto(resolved); err != nil {
+					return err
+				}
+			default:
+				// A directory reference to a nested base: find
+				// whichever recognized kustomization file name exists
+				// there and recurse into it.
+				tree, err := client.ListTree(ctx, p.ID, p.DefaultBranch, resolved)
+				if err != nil {
+					return err
+				}
+				nested := kustomizationFiles(mapEntries(tree))
+				if len(nested) == 0 {
+					return fmt.Errorf("kustomize: no kustomization file found in %s", resolved)
+				}
+				if err := resolveFile(nested[0].Path); err != nil {
+					return err
+				}
+			}
+		}
+
+		for _, ref := range patchFiles {
+			resolved, err := resolveRepoRelativePath(dir, ref)
+			if err != nil {
+				return err
+			}
+			if _, err := fetchInto(resolved); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
+	if err := resolveFile(rootPath); err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+// resolveRepoRelativePath resolves ref (a resources/bases/patches
+// entry, exactly as written in a kustomization file at dir) against
+// dir into a repository-root-relative path, rejecting anything that
+// looks remote (detect.IsUnsupportedReference) or that would escape
+// the repository root once cleaned - both fail closed rather than
+// being silently clamped, since either case means this reference
+// cannot be safely resolved as "a path within this repository."
+func resolveRepoRelativePath(dir, ref string) (string, error) {
+	if detect.IsUnsupportedReference(ref) {
+		return "", fmt.Errorf("kustomize: %s references unsupported remote path %q", dir, ref)
+	}
+	resolved := path.Clean(path.Join(dir, ref))
+	if resolved == ".." || strings.HasPrefix(resolved, "../") {
+		return "", fmt.Errorf("kustomize: %s references a path outside the repository: %q", dir, ref)
+	}
+	return resolved, nil
+}
+
+// analyzeKustomizeOverlays finds root-level directories named
+// "kubernetes", "k8s", or "openshift" (the same convention
+// analyzeKubernetesManifests uses) and renders any kustomization file
+// found anywhere within them (see kustomizationCandidates), via
+// resolveKustomizationFiles + detect.RenderKustomization.
+//
+// One candidate's resolve/render failure is recorded (the first one
+// encountered, in path order) but does not abort the others - a
+// partial list of overlays is fine; a partial single overlay never is,
+// since RenderKustomization itself fails closed with no partial
+// result.
+func analyzeKustomizeOverlays(
+	ctx context.Context,
+	client *gitlab.Client,
+	p gitlab.Project,
+	rootEntries []inventory.Entry,
+	structureError string,
+	structureOK bool,
+	authFailed bool,
+) (overlays []inventory.KustomizeOverlay, analysisError string, newAuthFailure bool) {
+	if authFailed {
+		return []inventory.KustomizeOverlay{}, describeError(gitlab.ErrAuthentication), false
+	}
+	if !structureOK {
+		return []inventory.KustomizeOverlay{}, structureError, false
+	}
+
+	var dirs []inventory.Entry
+	for _, e := range rootEntries {
+		if e.Type == "directory" && kubernetesDirectoryNames[e.Name] {
+			dirs = append(dirs, e)
+		}
+	}
+	if len(dirs) == 0 {
+		return []inventory.KustomizeOverlay{}, "", false
+	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Path < dirs[j].Path })
+
+	candidates, walkErr := kustomizationCandidates(ctx, client, p, dirs)
+	if walkErr != nil && errors.Is(walkErr, gitlab.ErrAuthentication) {
+		return []inventory.KustomizeOverlay{}, describeError(walkErr), true
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Path < candidates[j].Path })
+
+	var found []inventory.KustomizeOverlay
+	var firstErr error
+	for _, c := range candidates {
+		files, err := resolveKustomizationFiles(ctx, client, p, c.Path)
+		if err != nil {
+			if errors.Is(err, gitlab.ErrAuthentication) {
+				return found, describeError(err), true
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		resources, err := detect.RenderKustomization(c.Path, files)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		found = append(found, inventory.KustomizeOverlay{Path: c.Path, Resources: resources})
+	}
+
+	// A candidate-level failure is more specific/relevant than an
+	// earlier, unrelated directory-listing failure, same priority
+	// analyzeKubernetesManifests gives a fetch failure over a walk
+	// failure.
+	if len(found) == 0 {
+		if firstErr != nil {
+			return []inventory.KustomizeOverlay{}, describeError(firstErr), false
+		}
+		if walkErr != nil {
+			return []inventory.KustomizeOverlay{}, describeError(walkErr), false
+		}
+	}
+	if found == nil {
+		found = []inventory.KustomizeOverlay{}
+	}
+	if walkErr != nil {
+		return found, describeError(walkErr), false
+	}
+	return found, "", false
 }
 
 // directoryPaths returns the directory entries from entries, excluding

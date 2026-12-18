@@ -13,16 +13,18 @@ import (
 	"sigs.k8s.io/kustomize/kyaml/filesys"
 )
 
-// kustomizationFileNames are the three file names kustomize itself
-// recognizes as a kustomization root, checked in this priority order
-// when more than one coexists in the same directory (matching
-// kustomize's own lookup order).
-var kustomizationFileNames = []string{"kustomization.yaml", "kustomization.yml", "Kustomization"}
+// KustomizationFileNames are the three file names kustomize itself
+// recognizes as a kustomization root, in this priority order when more
+// than one coexists in the same directory (matching kustomize's own
+// lookup order). internal/discovery uses the order directly when it
+// needs to pick one out of a directory listing; IsKustomizationFileName
+// is the convenience form for a plain membership check.
+var KustomizationFileNames = []string{"kustomization.yaml", "kustomization.yml", "Kustomization"}
 
 // IsKustomizationFileName reports whether name (a bare file name, not
 // a path) is one of the three kustomization file names.
 func IsKustomizationFileName(name string) bool {
-	for _, n := range kustomizationFileNames {
+	for _, n := range KustomizationFileNames {
 		if name == n {
 			return true
 		}
